@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,6 +47,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -53,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -60,6 +64,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -121,6 +126,19 @@ private fun accountLabel(accountName: String, accountType: String): String = whe
     accountType.equals(CalendarContract.ACCOUNT_TYPE_LOCAL, ignoreCase = true) -> "$accountName (phone only)"
     accountType.contains("google", ignoreCase = true) -> "$accountName (Google)"
     else -> "$accountName ($accountType)"
+}
+
+/** Section title plus a short plain-language helper line explaining what the section does. */
+@Composable
+private fun SettingsSectionHeader(title: String, subtitle: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SectionTitle(title)
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
 }
 
 /** Shows scheme and host only, so private iCal tokens are not visible at a glance. */
@@ -298,7 +316,11 @@ fun SettingsScreen(viewModel: MainViewModel) {
             }
             item(key = "calendar") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionTitle("Google / phone calendar sync")
+                    SettingsSectionHeader(
+                        title = "Your bookings \u2194 one calendar",
+                        subtitle = "Two-way. Your bookings are copied into one calendar on this phone; edits you make in that calendar come back. " +
+                            "Your phone's calendar account carries it to Google Calendar or CalDAV."
+                    )
                     CalendarSyncCard(
                         viewModel = viewModel,
                         settings = settings,
@@ -313,7 +335,11 @@ fun SettingsScreen(viewModel: MainViewModel) {
             }
             item(key = "sources") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionTitle("External booking sources (iCal)")
+                    SettingsSectionHeader(
+                        title = "Booking website links (iCal)",
+                        subtitle = "The app downloads these links itself every 6 hours \u2014 Google Calendar is not involved. " +
+                            "go-mmt gives one link per room: add each link separately and map it to that room."
+                    )
                     SourcesCard(
                         viewModel = viewModel,
                         feeds = feeds,
@@ -323,14 +349,21 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 }
             }
             item(key = "device-calendars") {
-                DeviceCalendarsCard(
-                    viewModel = viewModel,
-                    settings = settings,
-                    allCalendars = allCalendars,
-                    calendarsLoaded = calendarsLoaded,
-                    hasPermission = hasCalendarPermission,
-                    snackbarHostState = snackbarHostState
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SettingsSectionHeader(
+                        title = "Mirror another calendar (read-only)",
+                        subtitle = "Use this only when a booking website gives you no link to paste: subscribe to its link in Google Calendar, " +
+                            "then tick that calendar here. Updates arrive at Google's slower pace (often hours), and every event blocks the Whole Villa."
+                    )
+                    DeviceCalendarsCard(
+                        viewModel = viewModel,
+                        settings = settings,
+                        allCalendars = allCalendars,
+                        calendarsLoaded = calendarsLoaded,
+                        hasPermission = hasCalendarPermission,
+                        snackbarHostState = snackbarHostState
+                    )
+                }
             }
             item(key = "backup") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -451,6 +484,17 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     Text(
                         "Pick a calendar that is only for Homestay Diary. Every event already in the calendar you pick is imported as a booking the first time you sync. You can disconnect at any time.",
                         style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Never pick the same calendar that holds a booking website's subscription \u2014 its events would be imported as your bookings.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Text(
+                        "Booking website links do not belong here. For example, go-mmt gives one link per room: add each link separately under Booking website links and choose its room. " +
+                            "A single link that covers the whole property should be mapped to Whole Villa.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (!calendarsLoaded) {
                         Text("Looking for calendars\u2026", style = MaterialTheme.typography.bodyLarge)
@@ -1078,7 +1122,7 @@ private fun CalendarSyncCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun SourcesCard(
     viewModel: MainViewModel,
@@ -1090,6 +1134,7 @@ private fun SourcesCard(
     val unitsById = remember(units) { units.associateBy { it.id } }
     var deleteTarget by remember { mutableStateOf<IcalFeedEntity?>(null) }
     var revealedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var showAddSheet by rememberSaveable { mutableStateOf(false) }
 
     AppCard {
         Column(
@@ -1097,7 +1142,7 @@ private fun SourcesCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Add calendar links (iCal) from booking websites. Blocked dates appear in grey on the calendar and stop double bookings.",
+                text = "Links you add here are downloaded by the app itself. Blocked dates appear in grey on the calendar and stop double bookings.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1196,6 +1241,11 @@ private fun SourcesCard(
                     }
                 }
             }
+            PrimaryButton(
+                text = "Add booking source",
+                onClick = { showAddSheet = true },
+                modifier = Modifier.fillMaxWidth()
+            )
             Text(
                 text = "Calendar links can contain a private token. The link is hidden above; tap Show link when you need to check or copy it.",
                 style = MaterialTheme.typography.bodySmall,
@@ -1204,11 +1254,23 @@ private fun SourcesCard(
         }
     }
 
-    AddFeedForm(
-        viewModel = viewModel,
-        units = units,
-        snackbarHostState = snackbarHostState
-    )
+    if (showAddSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAddSheet = false },
+            sheetState = sheetState
+        ) {
+            AddFeedSheetContent(
+                viewModel = viewModel,
+                units = units,
+                onDismiss = { showAddSheet = false },
+                onAdded = { feedId ->
+                    showAddSheet = false
+                    scope.launch { snackbarHostState.showSnackbar(viewModel.fetchFeed(feedId).message) }
+                }
+            )
+        }
+    }
 
     val target = deleteTarget
     if (target != null) {
@@ -1238,129 +1300,142 @@ private fun SourcesCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddFeedForm(
+private fun AddFeedSheetContent(
     viewModel: MainViewModel,
     units: List<UnitEntity>,
-    snackbarHostState: SnackbarHostState
+    onDismiss: () -> Unit,
+    onAdded: (Long) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var expanded by remember { mutableStateOf(false) }
-    var label by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
-    var mappedUnitId by remember { mutableStateOf<Long?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    // rememberSaveable: rotation while the sheet is open keeps the half-typed form.
+    var label by rememberSaveable { mutableStateOf("") }
+    var url by rememberSaveable { mutableStateOf("") }
+    var mappedUnitValue by rememberSaveable { mutableStateOf(WHOLE_VILLA_CHIP_VALUE) }
+    val mappedUnitId: Long? = mappedUnitValue.takeIf { it >= 0L }
+    var error by rememberSaveable { mutableStateOf("") }
     var adding by remember { mutableStateOf(false) }
 
-    AppCard {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Add a booking website link",
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = "Paste one iCal link from a booking website. The app downloads it for you every 6 hours. Blocked dates then appear in grey on the calendar.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+            value = label,
+            onValueChange = { label = it; error = "" },
+            label = { Text("Source name") },
+            placeholder = { Text("For example, go-mmt or Airbnb") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = url,
+            onValueChange = { url = it; error = "" },
+            label = { Text("Calendar link (iCal URL)") },
+            placeholder = { Text("https://\u2026") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text("Which room does this link block?", style = MaterialTheme.typography.titleSmall)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text("Add a booking source", style = MaterialTheme.typography.titleMedium)
-            if (!expanded) {
-                SecondaryButton(
-                    text = "Add booking source",
-                    onClick = { expanded = true },
-                    modifier = Modifier.fillMaxWidth()
+            FilterChip(
+                selected = mappedUnitValue == WHOLE_VILLA_CHIP_VALUE,
+                onClick = { mappedUnitValue = WHOLE_VILLA_CHIP_VALUE },
+                modifier = Modifier.heightIn(min = 52.dp),
+                shape = RoundedCornerShape(14.dp),
+                label = { Text("Whole Villa", style = MaterialTheme.typography.labelLarge) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                 )
-            } else {
-                OutlinedTextField(
-                    value = label,
-                    onValueChange = { label = it; error = null },
-                    label = { Text("Source name") },
-                    placeholder = { Text("For example, go-mmt or Airbnb") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it; error = null },
-                    label = { Text("Calendar link (iCal URL)") },
-                    placeholder = { Text("https://\u2026") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text("Which room does this link block?", style = MaterialTheme.typography.titleSmall)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    FilterChip(
-                        selected = mappedUnitId == null,
-                        onClick = { mappedUnitId = null },
-                        modifier = Modifier.heightIn(min = 52.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        label = { Text("Whole Villa", style = MaterialTheme.typography.labelLarge) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
+            )
+            units.forEach { unit ->
+                FilterChip(
+                    selected = mappedUnitValue == unit.id,
+                    onClick = { mappedUnitValue = unit.id },
+                    modifier = Modifier.heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    label = { Text(unit.name, style = MaterialTheme.typography.labelLarge) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                     )
-                    units.forEach { unit ->
-                        FilterChip(
-                            selected = mappedUnitId == unit.id,
-                            onClick = { mappedUnitId = unit.id },
-                            modifier = Modifier.heightIn(min = 52.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            label = { Text(unit.name, style = MaterialTheme.typography.labelLarge) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        )
-                    }
-                }
-                error?.let { message ->
-                    Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                }
-                PrimaryButton(
-                    text = if (adding) "Adding\u2026" else "Add source",
-                    onClick = {
-                        val cleanLabel = label.trim()
-                        val cleanUrl = HttpIcalFetcher.normalizeUrl(url)
-                        when {
-                            cleanLabel.isEmpty() -> error = "Please enter a name for this source, such as go-mmt."
-                            !cleanUrl.startsWith("https://", ignoreCase = true) && !cleanUrl.startsWith("http://", ignoreCase = true) ->
-                                error = "Please paste the full calendar link. It should start with https:// or http://."
-                            adding -> Unit
-                            else -> {
-                                adding = true
-                                scope.launch {
-                                    val id = viewModel.addFeed(cleanLabel, cleanUrl, mappedUnitId)
-                                    adding = false
-                                    if (id == null) {
-                                        error = "The source could not be added. Check the name and link."
-                                    } else {
-                                        label = ""
-                                        url = ""
-                                        mappedUnitId = null
-                                        expanded = false
-                                        snackbarHostState.showSnackbar(viewModel.fetchFeed(id).message)
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    enabled = !adding,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                SecondaryButton(
-                    text = "Cancel",
-                    onClick = { expanded = false; error = null },
-                    modifier = Modifier.fillMaxWidth()
                 )
             }
-            Text(
-                text = "Where to get the link: ask the booking website for its iCal or calendar export link and paste it above. Airbnb, Booking.com and most other iCal links work. " +
-                    "go-mmt / Goibibo / MakeMyTrip do not always offer self-serve calendar links: if your host or account manager gave you a link, paste it here; otherwise subscribe to that link in Google Calendar, then tick that calendar under \"Other calendars on this phone\" below. " +
-                    "External links usually show blocked dates only, often without guest names, and some websites take time to update their link. Repeating events with simple daily, weekly, monthly or yearly rules are expanded for the next 9 months.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
+        if (error.isNotEmpty()) {
+            Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+        }
+        PrimaryButton(
+            text = if (adding) "Adding\u2026" else "Add source",
+            onClick = {
+                val cleanLabel = label.trim()
+                val cleanUrl = HttpIcalFetcher.normalizeUrl(url)
+                when {
+                    cleanLabel.isEmpty() -> error = "Please enter a name for this source, such as go-mmt."
+                    !cleanUrl.startsWith("https://", ignoreCase = true) && !cleanUrl.startsWith("http://", ignoreCase = true) ->
+                        error = "Please paste the full calendar link. It should start with https:// or http://."
+                    adding -> Unit
+                    else -> {
+                        adding = true
+                        scope.launch {
+                            val id = viewModel.addFeed(cleanLabel, cleanUrl, mappedUnitId)
+                            adding = false
+                            if (id == null) {
+                                error = "The source could not be added. Check the name and link."
+                            } else {
+                                error = ""
+                                label = ""
+                                url = ""
+                                mappedUnitValue = WHOLE_VILLA_CHIP_VALUE
+                                onAdded(id)
+                            }
+                        }
+                    }
+                }
+            },
+            enabled = !adding,
+            modifier = Modifier.fillMaxWidth()
+        )
+        SecondaryButton(
+            text = "Cancel",
+            onClick = { if (!adding) onDismiss() },
+            enabled = !adding,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            text = "Where to get the link: ask the booking website for its iCal or calendar export link and paste it above. Airbnb, Booking.com and most other sites work. " +
+                "go-mmt gives one link per room: add each room's link as a separate source and choose that room in the list above. " +
+                "A single link that covers the whole property should be mapped to Whole Villa. " +
+                "If go-mmt / Goibibo / MakeMyTrip gives you no link to paste, subscribe to its link in Google Calendar and tick that calendar under \"Mirror another calendar\" below; updates are slower and every event blocks the Whole Villa. " +
+                "Links usually show blocked dates only, often without guest names, and some websites update them with a delay. " +
+                "Simple repeating events (daily, weekly, monthly or yearly) are expanded for the next 9 months.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
+
+private const val WHOLE_VILLA_CHIP_VALUE = -1L
 
 @Composable
 private fun DeviceCalendarsCard(
@@ -1379,9 +1454,8 @@ private fun DeviceCalendarsCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Other calendars on this phone (read-only)", style = MaterialTheme.typography.titleMedium)
             Text(
-                text = "Tick any other calendar (for example a Google Calendar where you subscribed to a booking site's link). Its events, including repeating events, are shown as grey Whole Villa blocks so you do not double-book. They cannot be edited here. Your connected Homestay Diary calendar is left out automatically.",
+                text = "Ticked calendars (including their repeating events) are shown as grey Whole Villa blocks and cannot be edited here. Your connected Homestay Diary calendar is left out automatically.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1559,7 +1633,7 @@ private fun AboutCard() {
             Text("Homestay Diary", style = MaterialTheme.typography.titleLarge)
             Text("Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyLarge)
             Text(
-                "A simple, senior-friendly booking diary for small homestays and villas. Works fully without internet.",
+                "A simple, easy-to-use booking diary for small homestays and villas. Works fully without internet.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )

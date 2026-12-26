@@ -69,7 +69,7 @@ private val DarkColors = darkColorScheme(
     onErrorContainer = Color(0xFFFFDAD6)
 )
 
-/** Senior-friendly type scale: body text starts at 18-19sp, buttons at 19sp semibold. */
+/** Easy-to-read type scale: body text starts at 18-19sp, buttons at 19sp semibold. */
 val AppTypography = Typography(
     headlineLarge = TextStyle(fontSize = 32.sp, lineHeight = 40.sp, fontWeight = FontWeight.Bold),
     headlineMedium = TextStyle(fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold),

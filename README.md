@@ -1,10 +1,10 @@
 # Homestay Diary
 
-**A simple, offline-first booking manager for small homestays and villas (4–12 rooms), built for senior hosts.**
+**A simple, offline-first booking manager for small homestays and villas (4–12 rooms), built to be simple and easy to use.**
 
 Homestay Diary keeps your room bookings, arrivals, payments and availability on your own phone — no account, no sign-up and no server. It is designed for people who are comfortable with a diary and a phone call, not with dashboards: large text, high-contrast colours, big buttons and plain language ("Arriving today", "Mark paid", "Hold these dates"). It replaces the paper register and the wall calendar, and it warns you before you double-book a room.
 
-> Status: **0.1.0 MVP**. First preview release: [v0.1.0 (pre-release)](https://github.com/madebymaybe/homestay-diary/releases/tag/v0.1.0). Licensed under GPL-3.0. The first GitHub releases are debug-signed builds for sideloading and personal use — see [Release signing](#release-signing).
+> Status: **0.2.0**. Latest release: [v0.2.0](https://github.com/madebymaybe/homestay-diary/releases/tag/v0.2.0), signed with the maintainer's release key. Previous preview: [v0.1.0 (pre-release)](https://github.com/madebymaybe/homestay-diary/releases/tag/v0.1.0), which was debug-signed. Licensed under GPL-3.0. See [Release signing](#release-signing) for what that means when upgrading.
 
 ---
 
@@ -15,11 +15,11 @@ Homestay Diary keeps your room bookings, arrivals, payments and availability on 
 - **Add / edit booking** – whole-villa switch, room chips, check-in/check-out date pickers with a live night count, guest name and phone, adult/child steppers, total and advance in rupees with automatic balance and a "Fully paid" shortcut, booking source, status (Confirmed / Hold / Cancelled), notes. The draft survives rotation and process death; if a booking disappears before the form opens, the app says so instead of showing a blank form.
 - **Clash protection** – a booking that overlaps another active booking or an external block in the same room (or anywhere in the villa) triggers a plain-language dialog. You can go back or explicitly choose **Book anyway (override)**. Editing a booking never clashes with itself.
 - **Bookings list** – search by guest name or phone (searching looks across all months), filter (All, Confirmed, Hold, Balance due, Cancelled), month-by-month summary of collected, pending and total amounts.
-- **Calendar sync (two-way)** – mirrors bookings into one calendar on your phone using Android's own calendar storage (`CalendarContract`). Your phone or Google account carries it to Google Calendar or any CalDAV calendar. You can pick an existing calendar or create a phone-only "Homestay Diary" calendar (Google accounts need the calendar created in Google Calendar first; the app explains this and warns before importing a calendar that already has events). Edits made in Google Calendar come back into the app. Deletions made in the calendar are applied with a safety guard: one missing event out of several is marked Cancelled, but zero events or a large share missing cancels nothing until you confirm **Accept these deletions** in Settings. The stored connection is re-checked by account, type, name, owner and write access on every sync, and the app refuses to touch a calendar that no longer matches.
-- **External booking sources (iCal)** – paste calendar links from booking websites. Blocked dates appear in the grid, cannot be double-booked, and are read-only. HTML login pages, truncated files and other non-calendar responses never wipe existing blocks. A valid but empty answer keeps the previous blocks on the first try and only clears them if a second consecutive fetch is also empty. Simple repeating events (daily / weekly / monthly / yearly) are expanded for the next 9 months.
-- **Other calendars on this phone** – tick other calendars (for example a Google Calendar where you subscribed to a booking site's link) to mirror their events, including repeating events, as read-only Whole Villa blocks. Mirrored blocks are keyed per calendar, so two calendars with the same display name do not overwrite each other.
+- **Your bookings ↔ one calendar (two-way sync)** – mirrors bookings into one calendar on your phone using Android's own calendar storage (`CalendarContract`). Your phone or Google account carries it to Google Calendar or any CalDAV calendar. You can pick an existing calendar or create a phone-only "Homestay Diary" calendar (Google accounts need the calendar created in Google Calendar first; the app explains this and warns before importing a calendar that already has events). Edits made in Google Calendar come back into the app. Deletions made in the calendar are applied with a safety guard: one missing event out of several is marked Cancelled, but zero events or a large share missing cancels nothing until you confirm **Accept these deletions** in Settings. The stored connection is re-checked by account, type, name, owner and write access on every sync, and the app refuses to touch a calendar that no longer matches.
+- **Booking website links (iCal)** – paste calendar links from booking websites; the app downloads them itself every 6 hours, with Google Calendar not involved. Blocked dates appear in the grid, cannot be double-booked, and are read-only. go-mmt gives one link per room, so each link is added as its own source and mapped to that room; a single property-wide link is mapped to Whole Villa. HTML login pages, truncated files and other non-calendar responses never wipe existing blocks. A valid but empty answer keeps the previous blocks on the first try and only clears them if a second consecutive fetch is also empty. Simple repeating events (daily / weekly / monthly / yearly) are expanded for the next 9 months.
+- **Mirror another calendar (read-only)** – an optional fallback for sites that give no link to paste: tick another calendar (for example a Google Calendar where you subscribed to a booking site's link) to mirror its events, including repeating events, as read-only Whole Villa blocks. Updates arrive at Google's slower pace (often hours). Mirrored blocks are keyed per calendar, so two calendars with the same display name do not overwrite each other.
 - **Backup and restore** – export an unencrypted JSON backup (rooms, bookings, source links, property name) to a file you choose and import it later. Import validates the whole file (dates, amounts, guest counts, text lengths, room colours) before replacing anything, runs in the background with a blocking progress state, and cleans up calendar events of bookings that are not in the backup.
-- **Senior-friendly design** – body text 18–19sp, buttons 19sp semibold and at least 52–56dp tall, high-contrast light theme with a calm teal primary, dark theme following the system. No swipe gestures, no long-press-only actions and no icon-only controls without a spoken description. Calendar permission is explained in plain language; if Android stops asking, the app offers a direct button to its app settings.
+- **Simple and easy to use** – body text 18–19sp, buttons 19sp semibold and at least 52–56dp tall, high-contrast light theme with a calm teal primary, dark theme following the system. No swipe gestures, no long-press-only actions and no icon-only controls without a spoken description. Calendar permission is explained in plain language; if Android stops asking, the app offers a direct button to its app settings.
 - **Works without internet** – the only network request the app ever makes is fetching the iCal links you add yourself.
 
 ---
@@ -36,8 +36,8 @@ Homestay Diary keeps your room bookings, arrivals, payments and availability on 
 
 ## Install the APK from GitHub Releases
 
-1. Open the [v0.1.0 release page](https://github.com/madebymaybe/homestay-diary/releases/tag/v0.1.0) (or the [Releases page](https://github.com/madebymaybe/homestay-diary/releases) for newer releases).
-2. Download `homestay-diary-0.1.0-debug.apk` on your Android phone.
+1. Open the [v0.2.0 release page](https://github.com/madebymaybe/homestay-diary/releases/tag/v0.2.0) (or the [Releases page](https://github.com/madebymaybe/homestay-diary/releases) for newer releases).
+2. Download `homestay-diary-0.2.0-release.apk` on your Android phone.
 3. Open the downloaded file. If Android asks, allow "Install unknown apps" for your browser or file manager.
 4. Open **Homestay Diary** from the app drawer.
 
@@ -45,9 +45,13 @@ Every push and pull request also builds a debug APK in GitHub Actions; you can d
 
 Requirements: Android 8.0 (API 26) or newer.
 
-### A note on debug-signed releases
+### Release signing and upgrades
 
-Until maintainers publish a release signed with their own keystore, GitHub releases ship the **debug-signed** APK for sideloading and personal use. Debug signing is fine for trying the app and for a single phone, but it is **not suitable for production distribution**: the debug key is well known, anyone could build an update that Android accepts as the same app, and the key differs between build machines (so you cannot upgrade in place across machines). Back up your data with **Export backup** before switching between differently signed builds. For a real release, see below.
+- **v0.1.0** was a preview release signed with the **debug key**, for sideloading and personal use only.
+- **From v0.2.0 on, GitHub releases are signed with the maintainer's release key.** The keystore is kept outside this repository (never committed); releases are built by the maintainer with `keystore.properties` or the `HOMESTAY_*` environment variables described under [Release signing](#release-signing).
+- **Upgrading from v0.1.0:** the release key is different from the debug key, so Android will not install v0.2.0 over v0.1.0. First use **Settings → Backup → Export backup (JSON)** in v0.1.0, uninstall v0.1.0, install `homestay-diary-0.2.0-release.apk`, then use **Import backup (JSON)**. Bookings and sources come back from the backup; the calendar connection needs to be set again in Settings, and existing calendar events are adopted rather than duplicated.
+- **Upgrading from v0.2.0 onward:** every release is signed with the same release key, so newer APKs install over older ones and keep your data.
+- **For forks and local builds:** without a keystore the release build stays unsigned and the debug build uses the standard debug key. The debug key is well known, so do not distribute debug-signed builds as production releases.
 
 ---
 
@@ -86,7 +90,9 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ### Release signing
 
-`assembleRelease` works without any signing setup and produces `app/build/outputs/apk/release/app-release-unsigned.apk`. To produce a signed release APK, create a keystore **outside the repository** and provide its details either in a git-ignored `keystore.properties` in the repo root:
+Official GitHub releases from **v0.2.0** onward are signed with the maintainer's release key; the keystore and its passwords are kept outside this repository. (v0.1.0 was debug-signed and therefore cannot be upgraded in place — see [Release signing and upgrades](#release-signing-and-upgrades).)
+
+For forks and local builds, `assembleRelease` works without any signing setup and produces `app/build/outputs/apk/release/app-release-unsigned.apk`. To produce a signed release APK, create a keystore **outside the repository** and provide its details either in a git-ignored `keystore.properties` in the repo root:
 
 ```properties
 storeFile=C\:\\keys\\homestay-diary-release.jks
@@ -117,15 +123,17 @@ Room schema JSON is exported to `app/schemas/` on every build (`AppDatabase`), s
 
 ---
 
-## Getting iCal links from booking sites
+## Booking website links (iCal)
 
-External sources work with **iCal / ICS calendar links**. Open the app → **Settings → External booking sources (iCal)** → **Add booking source**, give it a name (for example `go-mmt`), paste the link, choose which room it blocks (or **Whole Villa**) and save. The app fetches it immediately and then every 6 hours (and whenever you press **Fetch now** or **Sync now**).
+External sources work with **iCal / ICS calendar links**. Open the app → **Settings → Booking website links (iCal)** → **Add booking source**. A sheet titled **Add a booking website link** opens: give it a name (for example `go-mmt`), paste the link, choose which room it blocks (or **Whole Villa**) and tap **Add source**. The app fetches it immediately and then every 6 hours (and whenever you press **Fetch now** or **Sync now**); Google Calendar is not involved in this path.
+
+**go-mmt gives one link per room.** Add each room's link as a separate source and map it to that room. If you have a single link that covers the whole property, add it once and map it to **Whole Villa**.
 
 - **Airbnb** – in your hosting account, open a listing's calendar → Availability settings → **Sync calendars** → **Export calendar** and copy the iCal link.
 - **Booking.com** – in the extranet, open **Calendar** → **Sync calendars** (or "Connect to other calendars") → export the iCal link.
 - **MakeMyTrip / Goibibo / go-mmt** – there is no universally available self-serve iCal link. Many properties only get one from their account manager or extranet, and some do not offer one at all.
-  - If your host or account manager has given you a calendar link, paste it directly as a source above.
-  - If the link is a subscription, **subscribe to it in Google Calendar** (or another calendar app on the phone), then come back here → **Other calendars on this phone** → tick that calendar. Its events, including repeating events, are mirrored as grey Whole Villa blocks so you cannot double-book.
+  - If your host or account manager has given you one or more calendar links, paste each one under **Booking website links (iCal)** and choose its room (or **Whole Villa** for a single property-wide link). For go-mmt, add the per-room links separately and map each to its room.
+  - If the link is a subscription and you cannot paste it here, **subscribe to it in Google Calendar** (or another calendar app on the phone), then come back here → **Mirror another calendar (read-only)** → tick that calendar. Its events, including repeating events, are mirrored as grey Whole Villa blocks so you cannot double-book. Use this only as a fallback: updates arrive at Google's slower pace (often hours), and every event blocks the Whole Villa.
   - If no link is available, add the go-mmt reservations by hand as soon as you receive them.
 
 **What to expect from external feeds**
@@ -144,7 +152,7 @@ External sources work with **iCal / ICS calendar links**. Open the app → **Set
 
 ## Calendar sync: how it works
 
-- The app writes **all-day events** (UTC dates, check-out exclusive) into one calendar you choose or create via **Settings → Connect calendar**.
+- The app writes **all-day events** (UTC dates, check-out exclusive) into one calendar you choose or create via **Settings → Your bookings ↔ one calendar → Connect calendar**. This is the only Settings section that writes to Google Calendar or CalDAV.
 - Event title: `Guest Name · Room 1` or `Guest Name · Whole Villa`. Guest names may themselves contain ` · `; the room suffix is resolved from the right using the active room names (longest match first), otherwise the last separator is used.
 - Event description: a readable summary (phone, check-in/out, nights, guests, total/advance/balance, source, notes) followed by a small machine footer:
   ```
@@ -152,9 +160,9 @@ External sources work with **iCal / ICS calendar links**. Open the app → **Set
   hd:v1;id=12;in=2026-12-26;out=2026-12-28;status=CONFIRMED;total=5000;advance=2000;adults=2;children=1;source=CALL
   ```
 - If you edit an event in Google Calendar (title, dates, availability busy/tentative, or the readable fields/footer), the app updates the matching booking on the next sync. If the `Phone:` or `Notes:` lines are missing from an edited event, the app keeps the existing phone and notes instead of blanking them. Cancelling a booking in the app deletes its event.
-- **Deleting events in the calendar:** if you delete an event in Google Calendar while the app has other bookings whose events are missing, the app protects you from mass cancellation: one missing event out of several is marked Cancelled, but zero events or a large share missing (more than 25% of linked bookings, and more than one) shows a warning and cancels nothing. If you really deleted those events, open **Settings → Google / phone calendar sync** after the warning and press **Accept these deletions (cancel N)**; a confirmation dialog explains that the missing bookings will be marked Cancelled, and only then does the app cancel them.
+- **Deleting events in the calendar:** if you delete an event in Google Calendar while the app has other bookings whose events are missing, the app protects you from mass cancellation: one missing event out of several is marked Cancelled, but zero events or a large share missing (more than 25% of linked bookings, and more than one) shows a warning and cancels nothing. If you really deleted those events, open **Settings → Your bookings ↔ one calendar** after the warning and press **Accept these deletions (cancel N)**; a confirmation dialog explains that the missing bookings will be marked Cancelled, and only then does the app cancel them.
 - Events created directly in the connected calendar (without the footer) are imported as new bookings. If the title ends with ` · <room name>`, they go to that room; ` · Whole Villa` or an unknown suffix goes to Whole Villa (with a note for an unknown room name). Their source is set to "Other". Duplicate events carrying the same footer id are cleaned up: the linked event is kept and extras are deleted.
-- **Choosing a calendar:** every event already in a calendar is imported the first time you sync it, so the connect dialog shows how many events each writable calendar contains and asks for explicit confirmation before using a calendar that is not empty. Third-party apps generally cannot create calendars inside Google accounts, so the app only offers "Create Homestay Diary calendar" for phone-only (local) accounts; for Google accounts it asks you to create a separate "Homestay Diary" calendar in Google Calendar first and then pick it here. If no writable calendar exists at all, a phone-only calendar can be created as a fallback.
+- **Choosing a calendar:** every event already in a calendar is imported the first time you sync it, so the connect dialog shows how many events each writable calendar contains and asks for explicit confirmation before using a calendar that is not empty. **Never pick the same calendar that holds a booking website's subscription** — its events would be imported as your bookings. Booking website links, including go-mmt's one-link-per-room feeds, belong under **Booking website links (iCal)**, not here: add each go-mmt room link separately and choose its room, and map a single property-wide link to Whole Villa. Third-party apps generally cannot create calendars inside Google accounts, so the app only offers "Create Homestay Diary calendar" for phone-only (local) accounts; for Google accounts it asks you to create a separate "Homestay Diary" calendar in Google Calendar first and then pick it here. If no writable calendar exists at all, a phone-only calendar can be created as a fallback.
 - **Deletion safety:** deleting a booking writes the row delete and a tombstone in one database transaction, then removes the calendar event. If the event cannot be removed right away (calendar disconnected, permission off, provider error), the tombstone survives. Later syncs delete any event whose event id or footer booking id matches a tombstone and never import it as a new booking. Disconnecting and reconnecting — even to the same calendar — cannot resurrect a deleted booking. To stop tombstones piling up forever, each sync first forgets tombstones older than 30 days that do **not** belong to the currently connected calendar; tombstones for the connected calendar are never aged out while their event is still unconfirmed.
 - **Out-of-sync protection:** if a successful calendar read suddenly shows zero events while active bookings are linked, or more than 25% of linked events (and more than one) are missing, the app cancels nothing, shows "Calendar looks out of sync — no bookings were cancelled. Sync again to check, or accept these deletions only if you really deleted them in your calendar.", and does not record a successful sync time. When this warning was the last sync result, Settings shows the same message with an **Accept these deletions (cancel N)** button and a confirmation dialog; accepting re-runs the cancellation ignoring the guard. A read error (null cursor) is a complete no-op.
 - **Connection identity:** the calendar's account, account type, display name, owner and write access are saved when you connect and re-checked on every push and sync. If the calendar row no longer matches (for example after a phone migration or restore), the app refuses to read, push, import or cancel anything from it, and Settings shows a **Reconnect calendar** button.
@@ -189,7 +197,7 @@ See [PRIVACY.md](PRIVACY.md) for the full statement.
 
 ---
 
-## Limitations (0.1.0)
+## Limitations (0.2.0)
 
 - **No cloud sync of the app's own database** — the calendar is the sync mirror. Two phones do not share bookings except through events in a shared calendar.
 - **OTA feeds**: external sites may update their iCal links with a delay; go-mmt / Goibibo / MakeMyTrip feeds usually do not include guest names, phone numbers or amounts. Feeds that return HTML, error pages or incomplete files are rejected safely, and a first empty answer keeps the previous blocks.
@@ -200,7 +208,7 @@ See [PRIVACY.md](PRIVACY.md) for the full statement.
 - **Google account calendars** cannot be created by the app; create the "Homestay Diary" calendar in Google Calendar and pick it in the app, or use a phone-only calendar.
 - **No recurring bookings, no invoices/PDF, no GST reports, no multi-property support yet.**
 - **UI strings are English only and hard-coded in Kotlin** for now (a future refactor will move them to string resources with translations).
-- **First releases are debug-signed** unless maintainers configure a release keystore (see above).
+- **Release signing history:** v0.1.0 was debug-signed. From v0.2.0 on, GitHub releases are signed with the maintainer's release key, so v0.2.0 must be installed as a fresh install after exporting/importing a backup from v0.1.0; later releases upgrade in place (see [Release signing and upgrades](#release-signing-and-upgrades)).
 - Android 10+ restricts background app starts, but the app does not rely on them; sync runs through WorkManager.
 
 ---
@@ -219,8 +227,9 @@ See [PRIVACY.md](PRIVACY.md) for the full statement.
 
 ## Tests
 
-167 pure-JVM unit tests cover the logic that must never break, including in-memory fakes for the calendar sync, external source and backup restore logic:
+185 pure-JVM unit tests cover the logic that must never break, including in-memory fakes for the calendar sync, external source and backup restore logic:
 
+- calendar grid row builder (free days, multi-night and clipped ranges, Whole Villa bookings and blocks, unit blocks, booking-over-block precedence, earliest start then lowest-id tie-breaks, cancelled/unknown-unit/out-of-window items, zero day count, precomputed date labels)
 - overlap and conflict rules (half-open intervals, whole villa, external blocks, cancelled bookings, editing self-exclusion)
 - nights, balances, advance clamping and monthly collected/pending/total sums
 - Indian rupee formatting and phone normalisation for `tel:` and `wa.me`

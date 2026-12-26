@@ -103,7 +103,7 @@ fun TodayScreen(
         ) {
             item(key = "title-arriving") { SectionTitle("Arriving today") }
             if (arriving.isEmpty()) {
-                item(key = "empty-arriving") { EmptyStateCard("No arrivals today \uD83C\uDF89") }
+                item(key = "empty-arriving") { EmptyStateCard("No arrivals today") }
             } else {
                 items(arriving, key = { "arr-${it.id}" }) { booking ->
                     TodayBookingCard(

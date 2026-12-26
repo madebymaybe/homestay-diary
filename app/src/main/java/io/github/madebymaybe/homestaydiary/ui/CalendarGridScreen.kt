@@ -79,8 +79,8 @@ private val BASE_UNIT_COL_WIDTH = 136.dp
 private val BASE_GRID_ROW_HEIGHT = 58.dp
 private val BASE_HEADER_HEIGHT = 64.dp
 private const val GRID_FONT_CAP = 1.5f
-private const val VISIBLE_DAYS = 120
-private const val DAYS_BEFORE_TODAY = 7
+private const val VISIBLE_DAYS = GridRowBuilderDefaults.VISIBLE_DAYS
+private const val DAYS_BEFORE_TODAY = GridRowBuilderDefaults.DAYS_BEFORE_TODAY
 
 /** Grid geometry scaled together with the (capped) font scale so large text never clips in cells. */
 private data class GridDims(
@@ -90,68 +90,27 @@ private data class GridDims(
     val headerHeight: Dp
 )
 
+/** Theme colours captured once at screen level so cells never read MaterialTheme during scroll. */
+private data class GridPalette(
+    val freeBackground: Color,
+    val freeContent: Color,
+    val freeBorder: Color,
+    val dateTodayBackground: Color,
+    val dateTodayContent: Color,
+    val dateContent: Color
+)
+
+// Shapes are immutable value holders; hoisted so no cell allocates one while scrolling.
+private val GridCellShape = RoundedCornerShape(9.dp)
+private val GridLegendSwatchShape = RoundedCornerShape(4.dp)
+private val GridFabShape = RoundedCornerShape(18.dp)
+
 private val CONFIRMED_BG = Color(0xFF00796B)
 private val CONFIRMED_TEXT = Color(0xFFFFFFFF)
 private val HOLD_BG = Color(0xFFF6C453)
 private val HOLD_TEXT = Color(0xFF3E2A00)
 private val BLOCK_BG = Color(0xFFCFD8DC)
 private val BLOCK_TEXT = Color(0xFF263238)
-
-private sealed interface GridItem {
-    data class BookingItem(val booking: BookingEntity) : GridItem
-    data class BlockItem(val block: ExternalBlockEntity) : GridItem
-}
-
-private data class GridRowModel(
-    val epochDay: Long,
-    val isToday: Boolean,
-    val wholeVilla: GridItem?,
-    val cells: List<GridItem?>
-)
-
-private fun buildRows(
-    startEpochDay: Long,
-    dayCount: Int,
-    todayEpochDay: Long,
-    units: List<UnitEntity>,
-    bookings: List<BookingEntity>,
-    blocks: List<ExternalBlockEntity>
-): List<GridRowModel> {
-    val activeBookings = bookings.filter { it.status != BookingStatus.CANCELLED && it.checkOutEpochDay > it.checkInEpochDay }
-    val activeBlocks = blocks.filter { it.endEpochDay > it.startEpochDay }
-    return (0 until dayCount).map { offset ->
-        val day = startEpochDay + offset
-        val wholeBooking = activeBookings
-            .filter { it.unitId == null && it.checkInEpochDay <= day && day < it.checkOutEpochDay }
-            .minWithOrNull(compareBy({ it.checkInEpochDay }, { it.id }))
-        val wholeBlock = if (wholeBooking != null) null else activeBlocks
-            .filter { it.unitId == null && it.startEpochDay <= day && day < it.endEpochDay }
-            .minWithOrNull(compareBy({ it.startEpochDay }, { it.id }))
-        val whole: GridItem? = when {
-            wholeBooking != null -> GridItem.BookingItem(wholeBooking)
-            wholeBlock != null -> GridItem.BlockItem(wholeBlock)
-            else -> null
-        }
-        val cells: List<GridItem?> = if (whole != null) {
-            emptyList()
-        } else {
-            units.map { unit ->
-                val booking = activeBookings
-                    .filter { it.unitId == unit.id && it.checkInEpochDay <= day && day < it.checkOutEpochDay }
-                    .minWithOrNull(compareBy({ it.checkInEpochDay }, { it.id }))
-                if (booking != null) {
-                    GridItem.BookingItem(booking)
-                } else {
-                    val block = activeBlocks
-                        .filter { it.unitId == unit.id && it.startEpochDay <= day && day < it.endEpochDay }
-                        .minWithOrNull(compareBy({ it.startEpochDay }, { it.id }))
-                    if (block != null) GridItem.BlockItem(block) else null
-                }
-            }
-        }
-        GridRowModel(epochDay = day, isToday = day == todayEpochDay, wholeVilla = whole, cells = cells)
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -173,8 +132,9 @@ fun CalendarGridScreen(
     val activeUnits = remember(units) {
         units.filter { it.isActive }.sortedWith(compareBy({ it.sortOrder }, { it.id })).ifEmpty { units }
     }
+    // Built once per data/date change; scrolling only reads the immutable rows.
     val rows = remember(startEpoch, todayEpoch, activeUnits, bookings, blocks) {
-        buildRows(startEpoch, VISIBLE_DAYS, todayEpoch, activeUnits, bookings, blocks)
+        buildGridRows(startEpoch, VISIBLE_DAYS, todayEpoch, activeUnits, bookings, blocks)
     }
 
     val listState = rememberLazyListState()
@@ -189,6 +149,17 @@ fun CalendarGridScreen(
         rowHeight = BASE_GRID_ROW_HEIGHT * appliedGridScale,
         headerHeight = BASE_HEADER_HEIGHT * appliedGridScale
     )
+    val colorScheme = MaterialTheme.colorScheme
+    val palette = remember(colorScheme) {
+        GridPalette(
+            freeBackground = colorScheme.surface,
+            freeContent = colorScheme.onSurfaceVariant,
+            freeBorder = colorScheme.outlineVariant,
+            dateTodayBackground = colorScheme.primaryContainer,
+            dateTodayContent = colorScheme.onPrimaryContainer,
+            dateContent = colorScheme.onSurface
+        )
+    }
 
     var freeTarget by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     var blockInfo by remember { mutableStateOf<ExternalBlockEntity?>(null) }
@@ -215,7 +186,7 @@ fun CalendarGridScreen(
         floatingActionButton = {
             Surface(
                 onClick = { onNewBooking(activeUnits.firstOrNull()?.id, todayEpoch, false) },
-                shape = RoundedCornerShape(18.dp),
+                shape = GridFabShape,
                 color = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 shadowElevation = 6.dp,
@@ -300,7 +271,7 @@ fun CalendarGridScreen(
                                         .width(dims.unitColWidth)
                                         .height(dims.headerHeight)
                                         .padding(2.dp)
-                                        .clip(RoundedCornerShape(9.dp))
+                                        .clip(GridCellShape)
                                         .background(Color(unit.colorArgb))
                                         .padding(horizontal = 6.dp),
                                     contentAlignment = Alignment.Center
@@ -325,14 +296,18 @@ fun CalendarGridScreen(
                             .fillMaxWidth(),
                         contentPadding = PaddingValues(bottom = 108.dp)
                     ) {
-                        items(count = VISIBLE_DAYS, key = { index -> startEpoch + index }) { index ->
+                        items(
+                            count = VISIBLE_DAYS,
+                            key = { index -> startEpoch + index },
+                            contentType = { "grid-row" }
+                        ) { index ->
                             val row = rows[index]
                             GridRowView(
                                 row = row,
                                 units = activeUnits,
                                 dims = dims,
+                                palette = palette,
                                 horizontalScroll = horizontalScroll,
-                                todayEpoch = todayEpoch,
                                 onFreeClick = { unitId, epochDay -> freeTarget = unitId to epochDay },
                                 onBookingClick = { onEditBooking(it) },
                                 onBlockClick = { blockInfo = it },
@@ -454,9 +429,9 @@ private fun LegendItem(label: String, color: Color) {
         Box(
             modifier = Modifier
                 .size(16.dp)
-                .clip(RoundedCornerShape(4.dp))
+                .clip(GridLegendSwatchShape)
                 .background(color)
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(4.dp))
+                .border(1.dp, MaterialTheme.colorScheme.outline, GridLegendSwatchShape)
         )
         Spacer(Modifier.width(6.dp))
         Text(text = label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
@@ -468,8 +443,8 @@ private fun GridRowView(
     row: GridRowModel,
     units: List<UnitEntity>,
     dims: GridDims,
+    palette: GridPalette,
     horizontalScroll: androidx.compose.foundation.ScrollState,
-    todayEpoch: Long,
     onFreeClick: (unitId: Long, epochDay: Long) -> Unit,
     onBookingClick: (BookingEntity) -> Unit,
     onBlockClick: (ExternalBlockEntity) -> Unit,
@@ -483,7 +458,7 @@ private fun GridRowView(
             .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        DateCell(epochDay = row.epochDay, isToday = row.isToday, dims = dims)
+        DateCell(dateLabel = row.dateLabel, isToday = row.isToday, dims = dims, palette = palette)
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -492,27 +467,29 @@ private fun GridRowView(
             val whole = row.wholeVilla
             if (whole != null) {
                 WholeVillaBand(
-                    item = whole,
+                    cell = whole,
                     width = dims.unitColWidth * units.size.toFloat(),
                     dims = dims,
                     onClick = {
-                        when (whole) {
-                            is GridItem.BookingItem -> onWholeBookingClick(whole.booking)
-                            is GridItem.BlockItem -> onWholeBlockClick(whole.block)
-                        }
+                        val booking = whole.booking
+                        val block = whole.block
+                        if (booking != null) onWholeBookingClick(booking) else if (block != null) onWholeBlockClick(block)
                     }
                 )
             } else {
                 units.forEachIndexed { index, unit ->
-                    val item = row.cells.getOrNull(index)
+                    val cell = row.cells.getOrNull(index) ?: GridRowBuilderDefaults.FREE_CELL
                     UnitCell(
-                        item = item,
+                        cell = cell,
                         dims = dims,
+                        palette = palette,
                         onClick = {
-                            when (item) {
-                                null -> onFreeClick(unit.id, row.epochDay)
-                                is GridItem.BookingItem -> onBookingClick(item.booking)
-                                is GridItem.BlockItem -> onBlockClick(item.block)
+                            val booking = cell.booking
+                            val block = cell.block
+                            when {
+                                cell.isFree -> onFreeClick(unit.id, row.epochDay)
+                                booking != null -> onBookingClick(booking)
+                                block != null -> onBlockClick(block)
                             }
                         }
                     )
@@ -523,15 +500,15 @@ private fun GridRowView(
 }
 
 @Composable
-private fun DateCell(epochDay: Long, isToday: Boolean, dims: GridDims) {
-    val background = if (isToday) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-    val contentColor = if (isToday) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+private fun DateCell(dateLabel: String, isToday: Boolean, dims: GridDims, palette: GridPalette) {
+    val background = if (isToday) palette.dateTodayBackground else Color.Transparent
+    val contentColor = if (isToday) palette.dateTodayContent else palette.dateContent
     Box(
         modifier = Modifier
             .width(dims.dateColWidth)
             .height(dims.rowHeight)
             .padding(vertical = 3.dp, horizontal = 2.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .clip(GridCellShape)
             .background(background)
             .padding(horizontal = 8.dp),
         contentAlignment = Alignment.CenterStart
@@ -545,7 +522,7 @@ private fun DateCell(epochDay: Long, isToday: Boolean, dims: GridDims) {
                     maxLines = 1
                 )
                 Text(
-                    text = UiFormat.dayMonth(epochDay),
+                    text = dateLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = contentColor,
                     maxLines = 1,
@@ -554,7 +531,7 @@ private fun DateCell(epochDay: Long, isToday: Boolean, dims: GridDims) {
             }
         } else {
             Text(
-                text = UiFormat.dayMonth(epochDay),
+                text = dateLabel,
                 style = MaterialTheme.typography.labelMedium,
                 color = contentColor,
                 maxLines = 1,
@@ -565,35 +542,30 @@ private fun DateCell(epochDay: Long, isToday: Boolean, dims: GridDims) {
 }
 
 @Composable
-private fun UnitCell(item: GridItem?, dims: GridDims, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(9.dp)
+private fun UnitCell(cell: GridCellModel, dims: GridDims, palette: GridPalette, onClick: () -> Unit) {
     val background: Color
     val contentColor: Color
     val borderColor: Color
-    val label: String
-    when (item) {
-        null -> {
-            background = MaterialTheme.colorScheme.surface
-            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-            borderColor = MaterialTheme.colorScheme.outlineVariant
-            label = "Free"
+    when (cell.tone) {
+        GridTone.FREE -> {
+            background = palette.freeBackground
+            contentColor = palette.freeContent
+            borderColor = palette.freeBorder
         }
-        is GridItem.BookingItem -> {
-            if (item.booking.status == BookingStatus.TENTATIVE) {
-                background = HOLD_BG
-                contentColor = HOLD_TEXT
-            } else {
-                background = CONFIRMED_BG
-                contentColor = CONFIRMED_TEXT
-            }
-            borderColor = background
-            label = UiFormat.guestName(item.booking)
+        GridTone.CONFIRMED -> {
+            background = CONFIRMED_BG
+            contentColor = CONFIRMED_TEXT
+            borderColor = CONFIRMED_BG
         }
-        is GridItem.BlockItem -> {
+        GridTone.HOLD -> {
+            background = HOLD_BG
+            contentColor = HOLD_TEXT
+            borderColor = HOLD_BG
+        }
+        GridTone.BLOCKED -> {
             background = BLOCK_BG
             contentColor = BLOCK_TEXT
             borderColor = BLOCK_BG
-            label = item.block.sourceLabel
         }
     }
     Box(
@@ -601,15 +573,15 @@ private fun UnitCell(item: GridItem?, dims: GridDims, onClick: () -> Unit) {
             .width(dims.unitColWidth)
             .height(dims.rowHeight)
             .padding(2.dp)
-            .clip(shape)
+            .clip(GridCellShape)
             .background(background)
-            .border(1.dp, borderColor, shape)
+            .border(1.dp, borderColor, GridCellShape)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 2.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         Text(
-            text = label,
+            text = cell.label,
             style = MaterialTheme.typography.labelMedium,
             color = contentColor,
             maxLines = 2,
@@ -619,26 +591,21 @@ private fun UnitCell(item: GridItem?, dims: GridDims, onClick: () -> Unit) {
 }
 
 @Composable
-private fun WholeVillaBand(item: GridItem, width: Dp, dims: GridDims, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(9.dp)
+private fun WholeVillaBand(cell: GridCellModel, width: Dp, dims: GridDims, onClick: () -> Unit) {
     val background: Color
     val contentColor: Color
-    val label: String
-    when (item) {
-        is GridItem.BookingItem -> {
-            if (item.booking.status == BookingStatus.TENTATIVE) {
-                background = HOLD_BG
-                contentColor = HOLD_TEXT
-            } else {
-                background = CONFIRMED_BG
-                contentColor = CONFIRMED_TEXT
-            }
-            label = "Whole Villa \u00B7 ${UiFormat.guestName(item.booking)}"
+    when (cell.tone) {
+        GridTone.HOLD -> {
+            background = HOLD_BG
+            contentColor = HOLD_TEXT
         }
-        is GridItem.BlockItem -> {
+        GridTone.BLOCKED -> {
             background = BLOCK_BG
             contentColor = BLOCK_TEXT
-            label = "Whole Villa \u00B7 ${item.block.sourceLabel}"
+        }
+        else -> {
+            background = CONFIRMED_BG
+            contentColor = CONFIRMED_TEXT
         }
     }
     Box(
@@ -646,15 +613,15 @@ private fun WholeVillaBand(item: GridItem, width: Dp, dims: GridDims, onClick: (
             .width(width)
             .height(dims.rowHeight)
             .padding(2.dp)
-            .clip(shape)
+            .clip(GridCellShape)
             .background(background)
-            .border(1.dp, background, shape)
+            .border(1.dp, background, GridCellShape)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 2.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         Text(
-            text = label,
+            text = cell.label,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = contentColor,
             maxLines = 2,
