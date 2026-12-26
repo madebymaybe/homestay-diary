@@ -5,8 +5,9 @@ import io.github.madebymaybe.homestaydiary.domain.BookingStatus
 import io.github.madebymaybe.homestaydiary.domain.RoomPalette
 import io.github.madebymaybe.homestaydiary.domain.StayMath
 import io.github.madebymaybe.homestaydiary.sync.BackupRestoreManager
-import io.github.madebymaybe.homestaydiary.sync.CalendarConnection
 import io.github.madebymaybe.homestaydiary.sync.CalendarGateway
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlotKind
 import io.github.madebymaybe.homestaydiary.sync.CalendarSyncManager
 import io.github.madebymaybe.homestaydiary.sync.CalendarSyncReport
 import io.github.madebymaybe.homestaydiary.sync.ExternalSourceManager
@@ -25,6 +26,13 @@ data class UnitUsage(val bookings: Int, val feeds: Int, val blocks: Int) {
 }
 
 data class SyncOutcome(val message: String, val calendar: CalendarSyncReport)
+
+/** Result of connecting a slot: [connected] is false with a plain-language [message] on conflict. */
+data class ConnectSlotOutcome(
+    val connected: Boolean,
+    val message: String,
+    val report: CalendarSyncReport? = null
+)
 
 /**
  * Single place that coordinates Room writes with the calendar sync, external sources and backup
@@ -54,7 +62,7 @@ class HomestayRepository(
     /** Non-null when the most recent calendar sync ended in the out-of-sync guard warning. */
     val calendarOutOfSync: StateFlow<OutOfSyncWarning?> = calendarSync.outOfSync
 
-    /** First launch: four rooms named Room 1 .. Room 4. */
+    /** First launch: four rooms named Room 1 .. Room 4. Also runs the one-time legacy link migration. */
     suspend fun ensureSeeded() {
         seedMutex.withLock {
             if (unitDao.count() == 0) {
@@ -71,6 +79,7 @@ class HomestayRepository(
                 }
             }
         }
+        calendarSync.ensureLegacyMigration()
     }
 
     // ---------------------------------------------------------------- bookings
@@ -209,6 +218,7 @@ class HomestayRepository(
                 bookingDao.countForUnit(unitId) > 0 -> false
                 feedDao.countForUnit(unitId) > 0 -> false
                 blockDao.countForUnit(unitId) > 0 -> false
+                settingsStore.calendarSlots().any { it.kind == CalendarSlotKind.ROOM && it.unitId == unitId } -> false
                 else -> {
                     unitDao.deleteById(unitId)
                     true
@@ -223,34 +233,36 @@ class HomestayRepository(
         settingsStore.setPropertyName(name)
     }
 
-    // -------------------------------------------------------- calendar connection
+    // -------------------------------------------------------- calendar slots
 
-    suspend fun connectCalendar(
-        calendarId: Long,
-        accountName: String,
-        accountType: String,
-        displayName: String,
-        ownerAccount: String
-    ): CalendarSyncReport {
-        calendarSync.connectCalendar(
-            CalendarConnection(
-                calendarId = calendarId,
-                accountName = accountName,
-                accountType = accountType,
-                displayName = displayName,
-                ownerAccount = ownerAccount
+    /**
+     * Connects or replaces one slot (shared or a room) and syncs: existing bookings are pushed to
+     * the new slot, and the calendar's existing events are adopted or imported. A calendar already
+     * connected to another slot is rejected with a plain-language message.
+     */
+    suspend fun connectSlot(slot: CalendarSlot): ConnectSlotOutcome {
+        val result = calendarSync.connectSlot(slot)
+        if (!result.ok) {
+            return ConnectSlotOutcome(
+                connected = false,
+                message = result.error ?: "That calendar is already connected to another slot. Pick a different calendar."
             )
-        )
+        }
         externalSources.syncDeviceCalendars()
-        return calendarSync.syncAll()
+        val report = calendarSync.syncAll()
+        return ConnectSlotOutcome(connected = true, message = report.message, report = report)
     }
 
-    suspend fun disconnectCalendar() {
-        calendarSync.resetForDisconnect()
+    /**
+     * Removes a slot from settings. Events in the removed calendar are not deleted; the slot's links
+     * are parked so a reconnect of the same calendar adopts them, and tombstones stay active.
+     */
+    suspend fun removeSlot(slotKey: String) {
+        calendarSync.removeSlot(slotKey)
     }
 
-    /** Returns null when the stored calendar connection is still valid, otherwise a plain-language reason. */
-    suspend fun checkCalendarConnection(): String? = calendarSync.checkConnection()
+    /** slotKey -> plain-language reason for every connected slot whose calendar no longer validates. */
+    suspend fun checkSlotConnections(): Map<String, String> = calendarSync.checkSlotConnections()
 
     // ------------------------------------------------------------- external data
 
@@ -298,7 +310,10 @@ class HomestayRepository(
         if (lastRun > 0 && now - lastRun in 0 until FRESH_SYNC_WINDOW_MS) {
             return SyncOutcome(
                 message = "Already synced recently.",
-                calendar = CalendarSyncReport(connected = settingsStore.calendarConnection().isConnected, message = "Already synced recently.")
+                calendar = CalendarSyncReport(
+                    connected = settingsStore.calendarSlots().any { it.isConnected },
+                    message = "Already synced recently."
+                )
             )
         }
         return syncEverythingInternal(forceFeeds = false, now = now)
@@ -312,10 +327,18 @@ class HomestayRepository(
 
     /**
      * Explicit user override for the out-of-sync guard: re-runs cancellation of missing linked
-     * bookings (after the UI has shown a confirmation). Does not fetch feeds.
+     * bookings (after the UI has shown a confirmation) only for the slot(s) that produced the
+     * warning, so another calendar that happens to look empty meanwhile stays protected.
+     * Does not fetch feeds.
      */
     suspend fun acceptCalendarDeletions(): SyncOutcome {
-        val report = calendarSync.syncAll(ignoreMissingGuard = true)
+        val warning = calendarSync.outOfSync.value
+        val keys = warning?.slotKeys.orEmpty()
+        val report = if (warning != null && keys.isEmpty()) {
+            calendarSync.syncAll(ignoreMissingGuard = true)
+        } else {
+            calendarSync.syncAll(overrideSlotKeys = keys)
+        }
         return SyncOutcome(report.message, report)
     }
 

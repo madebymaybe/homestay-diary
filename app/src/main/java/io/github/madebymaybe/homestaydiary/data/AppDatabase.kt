@@ -33,9 +33,11 @@ class Converters {
         BookingEntity::class,
         ExternalBlockEntity::class,
         IcalFeedEntity::class,
-        DeletedBookingEntity::class
+        DeletedBookingEntity::class,
+        BookingEventEntity::class,
+        DeletedBookingEventEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 @TypeConverters(Converters::class)
@@ -45,6 +47,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun externalBlockDao(): ExternalBlockDao
     abstract fun icalFeedDao(): IcalFeedDao
     abstract fun deletedBookingDao(): DeletedBookingDao
+    abstract fun bookingEventDao(): BookingEventDao
+    abstract fun deletedBookingEventDao(): DeletedBookingEventDao
 
     companion object {
         /**
@@ -71,9 +75,43 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v2 -> v3: per-slot calendar links (booking_events) and per-calendar deletion tombstones
+         * (deleted_booking_events). Legacy columns on bookings/deleted_bookings stay in the schema
+         * for the one-time link migration and are no longer used by the sync engine afterwards.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `booking_events` (" +
+                        "`bookingId` INTEGER NOT NULL, " +
+                        "`slotKey` TEXT NOT NULL, " +
+                        "`calendarId` INTEGER NOT NULL, " +
+                        "`eventId` INTEGER NOT NULL, " +
+                        "`eventUid` TEXT, " +
+                        "`syncedSignature` TEXT, " +
+                        "PRIMARY KEY(`bookingId`, `slotKey`))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_booking_events_calendarId` ON `booking_events` (`calendarId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_booking_events_eventId` ON `booking_events` (`eventId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_booking_events_slotKey` ON `booking_events` (`slotKey`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `deleted_booking_events` (" +
+                        "`bookingId` INTEGER NOT NULL, " +
+                        "`calendarId` INTEGER NOT NULL, " +
+                        "`eventId` INTEGER NOT NULL, " +
+                        "`eventUid` TEXT, " +
+                        "`deletedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`bookingId`, `calendarId`))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_deleted_booking_events_eventId` ON `deleted_booking_events` (`eventId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_deleted_booking_events_calendarId` ON `deleted_booking_events` (`calendarId`)")
+            }
+        }
+
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "homestay-diary.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }

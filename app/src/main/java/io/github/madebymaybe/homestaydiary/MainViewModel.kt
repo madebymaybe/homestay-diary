@@ -9,6 +9,7 @@ import io.github.madebymaybe.homestaydiary.data.AppSettings
 import io.github.madebymaybe.homestaydiary.data.BackupData
 import io.github.madebymaybe.homestaydiary.data.BackupManager
 import io.github.madebymaybe.homestaydiary.data.BookingEntity
+import io.github.madebymaybe.homestaydiary.data.ConnectSlotOutcome
 import io.github.madebymaybe.homestaydiary.data.ExternalBlockEntity
 import io.github.madebymaybe.homestaydiary.data.HomestayRepository
 import io.github.madebymaybe.homestaydiary.data.IcalFeedEntity
@@ -18,7 +19,7 @@ import io.github.madebymaybe.homestaydiary.data.UnitUsage
 import io.github.madebymaybe.homestaydiary.domain.Conflict
 import io.github.madebymaybe.homestaydiary.domain.ConflictChecker
 import io.github.madebymaybe.homestaydiary.sync.CalendarInfo
-import io.github.madebymaybe.homestaydiary.sync.CalendarSyncReport
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
 import io.github.madebymaybe.homestaydiary.sync.CreatedCalendar
 import io.github.madebymaybe.homestaydiary.sync.FeedFetchResult
 import io.github.madebymaybe.homestaydiary.sync.OutOfSyncWarning
@@ -109,34 +110,22 @@ class MainViewModel(
 
     suspend fun deleteUnit(unitId: Long): Boolean = repo.deleteUnit(unitId)
 
-    // ---- calendar connection ----
+    // ---- calendar slots ----
     suspend fun loadWritableCalendars(): List<CalendarInfo> = repo.gateway.getWritableCalendars()
 
     suspend fun loadReadableCalendars(): List<CalendarInfo> = repo.gateway.getReadableCalendars()
 
-    suspend fun createCalendar(accountName: String, accountType: String): CreatedCalendar? =
-        repo.gateway.createCalendar(accountName, accountType)
+    suspend fun createCalendar(accountName: String, accountType: String, displayName: String): CreatedCalendar? =
+        repo.gateway.createCalendar(accountName, accountType, displayName)
 
-    suspend fun connectCalendar(calendar: CalendarInfo): CalendarSyncReport = repo.connectCalendar(
-        calendarId = calendar.id,
-        accountName = calendar.accountName,
-        accountType = calendar.accountType,
-        displayName = calendar.displayName,
-        ownerAccount = calendar.ownerAccount
-    )
+    /** Connects/replaces one slot (shared or a room) and syncs, pushing existing bookings there. */
+    suspend fun connectSlot(slot: CalendarSlot): ConnectSlotOutcome = repo.connectSlot(slot)
 
-    suspend fun connectCreatedCalendar(created: CreatedCalendar): CalendarSyncReport = repo.connectCalendar(
-        calendarId = created.id,
-        accountName = created.accountName,
-        accountType = created.accountType,
-        displayName = created.displayName,
-        ownerAccount = created.ownerAccount
-    )
+    /** Removes one slot from settings; events in the removed calendar are not deleted. */
+    suspend fun removeSlot(slotKey: String) = repo.removeSlot(slotKey)
 
-    suspend fun disconnectCalendar() = repo.disconnectCalendar()
-
-    /** Returns null when the stored calendar connection is still valid, otherwise a plain-language reason. */
-    suspend fun checkCalendarConnection(): String? = repo.checkCalendarConnection()
+    /** slotKey -> reason for connected slots whose calendar no longer validates. */
+    suspend fun checkSlotConnections(): Map<String, String> = repo.checkSlotConnections()
 
     // ---- sources ----
     suspend fun addFeed(label: String, url: String, unitId: Long?): Long? = repo.addFeed(label, url, unitId)

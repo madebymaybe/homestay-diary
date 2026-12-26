@@ -266,8 +266,12 @@ class ExternalSourceManager(
 
     /** Mirrors expanded instances from the selected device calendars as Whole Villa external blocks. */
     suspend fun syncDeviceCalendars() = mutex.withLock {
-        val connection = settings.calendarConnection()
-        val selected = settings.deviceSourceCalendarIds() - connection.calendarId
+        // A calendar connected to any slot must never be mirrored as a read-only Whole Villa source.
+        val connectedCalendarIds = settings.calendarSlots()
+            .filter { it.isConnected }
+            .map { it.calendarId }
+            .toSet()
+        val selected = settings.deviceSourceCalendarIds() - connectedCalendarIds
         if (selected.isEmpty()) {
             store.deleteAllDeviceBlocks()
             return@withLock

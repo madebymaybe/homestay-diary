@@ -2,34 +2,82 @@ package io.github.madebymaybe.homestaydiary.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import io.github.madebymaybe.homestaydiary.sync.CalendarConnection
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlotKind
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlotLogic
 import io.github.madebymaybe.homestaydiary.sync.SyncSettingsProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class AppSettings(
     val propertyName: String = "My Homestay",
-    /** -1 means no calendar is connected. */
-    val calendarId: Long = -1L,
-    val calendarAccountName: String = "",
-    val calendarAccountType: String = "",
-    val calendarDisplayName: String = "",
-    val calendarOwnerAccount: String = "",
+    /** Connected calendar slots: optional shared + one per room. */
+    val calendarSlots: List<CalendarSlot> = emptyList(),
     val lastSyncAt: Long = 0L,
-    /** Last time any full sync (calendar + feeds + device calendars) ran, used for startup freshness. */
+    /** Last time any full sync (calendars + feeds + device calendars) ran, used for startup freshness. */
     val lastSyncRunAt: Long = 0L,
     val deviceSourceCalendarIds: Set<Long> = emptySet()
 ) {
-    val isCalendarConnected: Boolean get() = calendarId != -1L
+    val connectedSlots: List<CalendarSlot> get() = calendarSlots.filter { it.isConnected }
+    val isAnyCalendarConnected: Boolean get() = calendarSlots.any { it.isConnected }
+    fun slot(slotKey: String): CalendarSlot? = calendarSlots.firstOrNull { it.slotKey == slotKey }
+}
 
-    fun toConnection(): CalendarConnection = CalendarConnection(
-        calendarId = calendarId,
-        accountName = calendarAccountName,
-        accountType = calendarAccountType,
-        displayName = calendarDisplayName,
-        ownerAccount = calendarOwnerAccount
-    )
+/** JSON (de)serialization of the connected calendar slots stored in SharedPreferences. */
+internal object CalendarSlotPrefsCodec {
+    fun encode(slots: List<CalendarSlot>): String {
+        val array = JSONArray()
+        for (slot in slots) {
+            array.put(
+                JSONObject()
+                    .put("slotKey", slot.slotKey)
+                    .put("kind", slot.kind.name)
+                    .put("unitId", slot.unitId ?: JSONObject.NULL)
+                    .put("calendarId", slot.calendarId)
+                    .put("accountName", slot.accountName)
+                    .put("accountType", slot.accountType)
+                    .put("displayName", slot.displayName)
+                    .put("ownerAccount", slot.ownerAccount)
+            )
+        }
+        return array.toString()
+    }
+
+    fun decode(json: String?): List<CalendarSlot> {
+        if (json.isNullOrBlank()) return emptyList()
+        return try {
+            val array = JSONArray(json)
+            val slots = ArrayList<CalendarSlot>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val kind = runCatching { CalendarSlotKind.valueOf(obj.optString("kind")) }.getOrNull() ?: continue
+                val unitId = if (obj.isNull("unitId")) null else obj.optLong("unitId").takeIf { obj.has("unitId") }
+                if (kind == CalendarSlotKind.ROOM && unitId == null) continue
+                val slotKey = when (kind) {
+                    CalendarSlotKind.SHARED -> CalendarSlot.SHARED_SLOT_KEY
+                    CalendarSlotKind.ROOM -> CalendarSlot.roomKey(unitId!!)
+                }
+                val slot = CalendarSlot(
+                    slotKey = slotKey,
+                    kind = kind,
+                    unitId = if (kind == CalendarSlotKind.SHARED) null else unitId,
+                    calendarId = obj.optLong("calendarId", -1L),
+                    accountName = obj.optString("accountName", ""),
+                    accountType = obj.optString("accountType", ""),
+                    displayName = obj.optString("displayName", ""),
+                    ownerAccount = obj.optString("ownerAccount", "")
+                )
+                // At most one slot per key.
+                if (slots.none { it.slotKey == slot.slotKey }) slots.add(slot)
+            }
+            slots
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 }
 
 /** Settings store backed by SharedPreferences and exposed as a StateFlow. */
@@ -37,35 +85,65 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val _settings = MutableStateFlow(read())
+    private val _settings = MutableStateFlow(readInitial())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     val current: AppSettings get() = _settings.value
 
-    private fun read(): AppSettings = AppSettings(
+    private fun readInitial(): AppSettings = AppSettings(
         propertyName = prefs.getString(KEY_PROPERTY_NAME, "My Homestay") ?: "My Homestay",
-        calendarId = prefs.getLong(KEY_CALENDAR_ID, -1L),
-        calendarAccountName = prefs.getString(KEY_CALENDAR_ACCOUNT_NAME, "") ?: "",
-        calendarAccountType = prefs.getString(KEY_CALENDAR_ACCOUNT_TYPE, "") ?: "",
-        calendarDisplayName = prefs.getString(KEY_CALENDAR_DISPLAY_NAME, "") ?: "",
-        calendarOwnerAccount = prefs.getString(KEY_CALENDAR_OWNER_ACCOUNT, "") ?: "",
+        calendarSlots = readOrMigrateSlots(),
         lastSyncAt = prefs.getLong(KEY_LAST_SYNC_AT, 0L),
         lastSyncRunAt = prefs.getLong(KEY_LAST_SYNC_RUN_AT, 0L),
-        deviceSourceCalendarIds = prefs.getStringSet(KEY_DEVICE_CALENDARS, emptySet())
+        deviceSourceCalendarIds = readDeviceIds()
+    ).let { settings ->
+        val connectedIds = settings.calendarSlots.filter { it.isConnected }.map { it.calendarId }.toSet()
+        settings.copy(deviceSourceCalendarIds = settings.deviceSourceCalendarIds - connectedIds)
+    }
+
+    /**
+     * v0.2 and earlier stored one calendar in individual keys. On first read with the slots key
+     * absent, turn a connected legacy calendar into the SHARED slot and persist the JSON list.
+     */
+    private fun readOrMigrateSlots(): List<CalendarSlot> {
+        if (prefs.contains(KEY_CALENDAR_SLOTS)) {
+            return CalendarSlotPrefsCodec.decode(prefs.getString(KEY_CALENDAR_SLOTS, "[]"))
+        }
+        val legacyId = prefs.getLong(KEY_CALENDAR_ID, -1L)
+        val migrated = if (legacyId != -1L) {
+            listOf(
+                CalendarSlot(
+                    slotKey = CalendarSlot.SHARED_SLOT_KEY,
+                    kind = CalendarSlotKind.SHARED,
+                    unitId = null,
+                    calendarId = legacyId,
+                    accountName = prefs.getString(KEY_CALENDAR_ACCOUNT_NAME, "") ?: "",
+                    accountType = prefs.getString(KEY_CALENDAR_ACCOUNT_TYPE, "") ?: "",
+                    displayName = prefs.getString(KEY_CALENDAR_DISPLAY_NAME, "") ?: "",
+                    ownerAccount = prefs.getString(KEY_CALENDAR_OWNER_ACCOUNT, "") ?: ""
+                )
+            )
+        } else {
+            emptyList()
+        }
+        prefs.edit().putString(KEY_CALENDAR_SLOTS, CalendarSlotPrefsCodec.encode(migrated)).apply()
+        return migrated
+    }
+
+    private fun readDeviceIds(): Set<Long> =
+        prefs.getStringSet(KEY_DEVICE_CALENDARS, emptySet())
             ?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet()
-    )
 
     @Synchronized
     private fun update(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_settings.value)
+        val raw = transform(_settings.value)
+        val connectedIds = raw.calendarSlots.filter { it.isConnected }.map { it.calendarId }.toSet()
+        // A calendar connected to any slot must never also be mirrored as a read-only device source.
+        val next = raw.copy(deviceSourceCalendarIds = raw.deviceSourceCalendarIds - connectedIds)
         _settings.value = next
         prefs.edit()
             .putString(KEY_PROPERTY_NAME, next.propertyName)
-            .putLong(KEY_CALENDAR_ID, next.calendarId)
-            .putString(KEY_CALENDAR_ACCOUNT_NAME, next.calendarAccountName)
-            .putString(KEY_CALENDAR_ACCOUNT_TYPE, next.calendarAccountType)
-            .putString(KEY_CALENDAR_DISPLAY_NAME, next.calendarDisplayName)
-            .putString(KEY_CALENDAR_OWNER_ACCOUNT, next.calendarOwnerAccount)
+            .putString(KEY_CALENDAR_SLOTS, CalendarSlotPrefsCodec.encode(next.calendarSlots))
             .putLong(KEY_LAST_SYNC_AT, next.lastSyncAt)
             .putLong(KEY_LAST_SYNC_RUN_AT, next.lastSyncRunAt)
             .putStringSet(KEY_DEVICE_CALENDARS, next.deviceSourceCalendarIds.map { it.toString() }.toSet())
@@ -73,31 +151,33 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
     }
 
     // ---- SyncSettingsProvider ----
-    override fun calendarConnection(): CalendarConnection = current.toConnection()
+    override fun calendarSlots(): List<CalendarSlot> = current.calendarSlots
 
-    override fun saveCalendarConnection(connection: CalendarConnection) {
-        update {
-            it.copy(
-                calendarId = connection.calendarId,
-                calendarAccountName = connection.accountName,
-                calendarAccountType = connection.accountType,
-                calendarDisplayName = connection.displayName,
-                calendarOwnerAccount = connection.ownerAccount,
-                // A connected calendar must never also be mirrored as a read-only device source.
-                deviceSourceCalendarIds = it.deviceSourceCalendarIds - connection.calendarId
+    override fun saveCalendarSlot(slot: CalendarSlot) {
+        val canonical = when (slot.kind) {
+            CalendarSlotKind.SHARED -> slot.copy(
+                slotKey = CalendarSlot.SHARED_SLOT_KEY,
+                unitId = null
             )
+            CalendarSlotKind.ROOM -> slot.copy(
+                slotKey = CalendarSlot.roomKey(slot.unitId ?: -1L)
+            )
+        }
+        update { settings ->
+            // A calendar can only belong to one slot. Never silently reassign it from another slot;
+            // the caller (CalendarSyncManager.connectSlot) rejects the conflict before calling this.
+            if (CalendarSlotLogic.findCalendarConflict(settings.calendarSlots, canonical) != null) {
+                settings
+            } else {
+                val kept = settings.calendarSlots.filter { it.slotKey != canonical.slotKey }
+                settings.copy(calendarSlots = kept + canonical)
+            }
         }
     }
 
-    override fun clearCalendarConnection() {
-        update {
-            it.copy(
-                calendarId = -1L,
-                calendarAccountName = "",
-                calendarAccountType = "",
-                calendarDisplayName = "",
-                calendarOwnerAccount = ""
-            )
+    override fun removeCalendarSlot(slotKey: String) {
+        update { settings ->
+            settings.copy(calendarSlots = settings.calendarSlots.filter { it.slotKey != slotKey })
         }
     }
 
@@ -108,27 +188,25 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
     override fun deviceSourceCalendarIds(): Set<Long> = current.deviceSourceCalendarIds
 
     override fun setDeviceSourceCalendarIds(ids: Set<Long>) = update {
-        it.copy(deviceSourceCalendarIds = ids - it.calendarId)
+        it.copy(deviceSourceCalendarIds = ids)
     }
 
     override fun propertyName(): String = current.propertyName
     override fun setPropertyName(name: String) = update { it.copy(propertyName = name) }
 
-    // ---- UI convenience ----
-    fun addCalendarToDeviceSources(calendarId: Long) = update {
-        it.copy(deviceSourceCalendarIds = it.deviceSourceCalendarIds + calendarId)
-    }
-
     companion object {
         private const val PREFS_NAME = "homestay_diary_settings"
         private const val KEY_PROPERTY_NAME = "property_name"
+        private const val KEY_CALENDAR_SLOTS = "calendar_slots_v3"
+        private const val KEY_LAST_SYNC_AT = "last_sync_at"
+        private const val KEY_LAST_SYNC_RUN_AT = "last_sync_run_at"
+        private const val KEY_DEVICE_CALENDARS = "device_calendars"
+
+        // Legacy v0.1/v0.2 single-calendar keys. Read once for the migration, never written again.
         private const val KEY_CALENDAR_ID = "calendar_id"
         private const val KEY_CALENDAR_ACCOUNT_NAME = "calendar_account_name"
         private const val KEY_CALENDAR_ACCOUNT_TYPE = "calendar_account_type"
         private const val KEY_CALENDAR_DISPLAY_NAME = "calendar_display_name"
         private const val KEY_CALENDAR_OWNER_ACCOUNT = "calendar_owner_account"
-        private const val KEY_LAST_SYNC_AT = "last_sync_at"
-        private const val KEY_LAST_SYNC_RUN_AT = "last_sync_run_at"
-        private const val KEY_DEVICE_CALENDARS = "device_calendars"
     }
 }

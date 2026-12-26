@@ -60,13 +60,6 @@ interface BookingDao {
     @Query("SELECT id FROM bookings WHERE unitId = :unitId AND status != 'CANCELLED'")
     suspend fun getActiveIdsForUnit(unitId: Long): List<Long>
 
-    /**
-     * Bookings that need a calendar write: either flagged dirty, or missing an event id
-     * while not cancelled (e.g. created before a calendar was connected).
-     */
-    @Query("SELECT * FROM bookings WHERE dirty = 1 OR (calendarEventId IS NULL AND status != 'CANCELLED')")
-    suspend fun getPendingForCalendarPush(): List<BookingEntity>
-
     @Insert
     suspend fun insert(booking: BookingEntity): Long
 
@@ -77,32 +70,25 @@ interface BookingDao {
     suspend fun update(booking: BookingEntity)
 
     /**
-     * Compare-and-set of the sync state: only clears dirty when the row has not been edited since
-     * [seenUpdatedAt]. Returns 0 when a newer revision exists, so the caller re-pushes it.
+     * Compare-and-set: clears dirty only when the row has not been edited since [seenUpdatedAt].
+     * Returns 0 when a newer revision exists, so the caller re-reads and re-pushes it.
      */
     @Query(
-        "UPDATE bookings SET calendarEventId = :eventId, calendarEventUid = :eventUid, " +
-            "dirty = 0, lastSyncedSignature = :signature WHERE id = :id AND updatedAt = :seenUpdatedAt"
+        "UPDATE bookings SET dirty = 0, lastSyncedSignature = :signature " +
+            "WHERE id = :id AND updatedAt = :seenUpdatedAt"
     )
-    suspend fun updateSyncStateCas(
-        id: Long,
-        seenUpdatedAt: Long,
-        eventId: Long?,
-        eventUid: String?,
-        signature: String?
-    ): Int
+    suspend fun clearDirtyCas(id: Long, seenUpdatedAt: Long, signature: String?): Int
 
+    /** Calendar-side deletion: cancels an unedited clean booking; later pushes delete its copies. */
     @Query(
-        "UPDATE bookings SET status = 'CANCELLED', calendarEventId = NULL, calendarEventUid = NULL, " +
-            "dirty = 0, lastSyncedSignature = :signature, updatedAt = :updatedAt " +
+        "UPDATE bookings SET status = 'CANCELLED', dirty = 1, updatedAt = :updatedAt " +
             "WHERE id = :id AND updatedAt = :seenUpdatedAt AND dirty = 0"
     )
-    suspend fun markCancelledFromCalendarCas(
-        id: Long,
-        seenUpdatedAt: Long,
-        updatedAt: Long,
-        signature: String?
-    ): Int
+    suspend fun cancelBookingCas(id: Long, seenUpdatedAt: Long, updatedAt: Long): Int
+
+    /** One-time v2 -> v3 migration: forget the old single-calendar link columns after copying them. */
+    @Query("UPDATE bookings SET calendarEventId = NULL, calendarEventUid = NULL WHERE id IN (:ids)")
+    suspend fun clearLegacyCalendarLinkColumns(ids: List<Long>)
 
     /** Targeted "mark fully paid" so it can never overwrite a concurrent pull edit. */
     @Query(
@@ -122,16 +108,39 @@ interface BookingDao {
 
     @Query("DELETE FROM bookings")
     suspend fun deleteAll()
+}
 
-    /**
-     * Called on disconnect / when connecting a calendar: forget event ids from the old calendar and
-     * queue every active booking for the next connected calendar. Existing events stay in the old calendar.
-     */
-    @Query(
-        "UPDATE bookings SET calendarEventId = NULL, calendarEventUid = NULL, lastSyncedSignature = NULL, " +
-            "dirty = CASE WHEN status = 'CANCELLED' THEN 0 ELSE 1 END"
-    )
-    suspend fun clearCalendarLinks()
+@Dao
+interface BookingEventDao {
+    @Query("SELECT * FROM booking_events")
+    suspend fun getAll(): List<BookingEventEntity>
+
+    @Query("SELECT * FROM booking_events WHERE bookingId = :bookingId")
+    suspend fun getForBooking(bookingId: Long): List<BookingEventEntity>
+
+    @Query("SELECT * FROM booking_events WHERE slotKey = :slotKey")
+    suspend fun getForSlot(slotKey: String): List<BookingEventEntity>
+
+    @Query("SELECT * FROM booking_events WHERE calendarId = :calendarId AND eventId = :eventId")
+    suspend fun findForEvent(calendarId: Long, eventId: Long): BookingEventEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(link: BookingEventEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(links: List<BookingEventEntity>)
+
+    @Query("DELETE FROM booking_events WHERE bookingId = :bookingId AND slotKey = :slotKey")
+    suspend fun deleteLink(bookingId: Long, slotKey: String)
+
+    @Query("DELETE FROM booking_events WHERE bookingId = :bookingId")
+    suspend fun deleteForBooking(bookingId: Long)
+
+    @Query("DELETE FROM booking_events WHERE slotKey = :slotKey")
+    suspend fun deleteForSlot(slotKey: String)
+
+    @Query("DELETE FROM booking_events")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -154,7 +163,59 @@ interface DeletedBookingDao {
     @Query("DELETE FROM deleted_bookings WHERE bookingId IN (:bookingIds)")
     suspend fun deleteByIds(bookingIds: List<Long>)
 
+    @Query("UPDATE deleted_bookings SET calendarEventId = NULL, calendarEventUid = NULL, calendarId = NULL WHERE bookingId IN (:ids)")
+    suspend fun clearLegacyColumns(ids: List<Long>)
+
+    /**
+     * Removes markers that no longer have any per-calendar event left to delete. Markers that still
+     * carry unmigrated v0.2 legacy columns are kept so the one-time migration can copy them later.
+     */
+    @Query(
+        "DELETE FROM deleted_bookings WHERE bookingId NOT IN (SELECT DISTINCT bookingId FROM deleted_booking_events) " +
+            "AND calendarEventId IS NULL AND calendarEventUid IS NULL AND calendarId IS NULL"
+    )
+    suspend fun pruneMarkersWithoutEvents(): Int
+
     @Query("DELETE FROM deleted_bookings")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface DeletedBookingEventDao {
+    @Query("SELECT * FROM deleted_booking_events")
+    suspend fun getAll(): List<DeletedBookingEventEntity>
+
+    @Query("SELECT * FROM deleted_booking_events WHERE bookingId = :bookingId")
+    suspend fun getForBooking(bookingId: Long): List<DeletedBookingEventEntity>
+
+    @Query("SELECT * FROM deleted_booking_events WHERE calendarId = :calendarId")
+    suspend fun getForCalendar(calendarId: Long): List<DeletedBookingEventEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(event: DeletedBookingEventEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(events: List<DeletedBookingEventEntity>)
+
+    @Query("DELETE FROM deleted_booking_events WHERE bookingId = :bookingId AND calendarId = :calendarId")
+    suspend fun deleteOne(bookingId: Long, calendarId: Long)
+
+    @Query("DELETE FROM deleted_booking_events WHERE calendarId = :calendarId AND deletedAt < :cutoff")
+    suspend fun deleteExpiredForCalendar(calendarId: Long, cutoff: Long): Int
+
+    @Query("DELETE FROM deleted_booking_events WHERE calendarId NOT IN (:calendarIds) AND deletedAt < :cutoff")
+    suspend fun deleteExpiredForOtherCalendars(calendarIds: List<Long>, cutoff: Long): Int
+
+    @Query("DELETE FROM deleted_booking_events WHERE deletedAt < :cutoff")
+    suspend fun deleteExpiredAll(cutoff: Long): Int
+
+    @Query("DELETE FROM deleted_booking_events WHERE bookingId IN (:bookingIds)")
+    suspend fun deleteForBookings(bookingIds: List<Long>)
+
+    @Query("DELETE FROM deleted_booking_events WHERE calendarId = :calendarId")
+    suspend fun deleteForCalendar(calendarId: Long)
+
+    @Query("DELETE FROM deleted_booking_events")
     suspend fun deleteAll()
 }
 

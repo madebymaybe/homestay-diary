@@ -45,9 +45,45 @@ data class BookingEntity(
 )
 
 /**
- * A booking that was deleted from the app. The tombstone lives in the same transaction as the row
- * delete and stops a calendar event that could not be removed yet (for example while disconnected)
- * from being re-imported as a brand-new booking.
+ * Per-slot event link: one row per booking and calendar slot. The slot's syncedSignature records
+ * which revision of the booking is present in that particular calendar.
+ */
+@Entity(
+    tableName = "booking_events",
+    primaryKeys = ["bookingId", "slotKey"],
+    indices = [Index("calendarId"), Index("eventId"), Index("slotKey")]
+)
+data class BookingEventEntity(
+    val bookingId: Long,
+    val slotKey: String,
+    val calendarId: Long,
+    val eventId: Long,
+    val eventUid: String? = null,
+    val syncedSignature: String? = null
+)
+
+/**
+ * An event that must still be deleted from a particular calendar after its booking was deleted
+ * (or removed by a backup restore). Rows are removed once the event is confirmed deleted; when a
+ * booking has no rows left, its [DeletedBookingEntity] marker is pruned too.
+ */
+@Entity(
+    tableName = "deleted_booking_events",
+    primaryKeys = ["bookingId", "calendarId"],
+    indices = [Index("eventId"), Index("calendarId")]
+)
+data class DeletedBookingEventEntity(
+    val bookingId: Long,
+    val calendarId: Long,
+    val eventId: Long,
+    val eventUid: String? = null,
+    val deletedAt: Long
+)
+
+/**
+ * "This booking id was deleted" marker (one per deleted booking). The actual per-calendar events
+ * still to delete live in [DeletedBookingEventEntity]. Legacy single-event columns are kept only
+ * for the one-time v2 -> v3 link migration.
  */
 @Entity(tableName = "deleted_bookings")
 data class DeletedBookingEntity(

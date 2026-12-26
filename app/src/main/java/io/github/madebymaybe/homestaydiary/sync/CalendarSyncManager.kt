@@ -1,7 +1,9 @@
 package io.github.madebymaybe.homestaydiary.sync
 
 import io.github.madebymaybe.homestaydiary.data.BookingEntity
+import io.github.madebymaybe.homestaydiary.data.BookingEventEntity
 import io.github.madebymaybe.homestaydiary.data.DeletedBookingEntity
+import io.github.madebymaybe.homestaydiary.data.DeletedBookingEventEntity
 import io.github.madebymaybe.homestaydiary.domain.BookingSource
 import io.github.madebymaybe.homestaydiary.domain.BookingStatus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,9 +13,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 data class CalendarSyncReport(
+    /** True when at least one calendar slot is connected. */
     val connected: Boolean,
     val needsReconnect: Boolean = false,
-    /** True when the connected calendar could not be read (null cursor); nothing was changed. */
+    val needsReconnectSlots: List<String> = emptyList(),
+    /** True when at least one valid connected calendar could not be read (null cursor). */
     val readFailed: Boolean = false,
     val pushed: Int = 0,
     val failedPushes: Int = 0,
@@ -25,25 +29,34 @@ data class CalendarSyncReport(
     val deletedDuplicateEvents: Int = 0,
     val prunedTombstones: Int = 0,
     val prunedExpiredTombstones: Int = 0,
-    /** Number of missing linked bookings protected by the out-of-sync guard (0 when the guard did not fire). */
+    /** Number of missing linked bookings protected by the out-of-sync guard across all slots. */
     val missingLinkedEvents: Int = 0,
     val warning: String? = null,
     val message: String = ""
 )
 
-/** Last sync ended in the out-of-sync warning; [missingCount] bookings can be cancelled via the explicit override. */
-data class OutOfSyncWarning(val missingCount: Int, val message: String)
+/**
+ * Last sync ended in the out-of-sync warning; [missingCount] bookings can be cancelled via the
+ * explicit override. [slotKeys] are the slots whose guard warned, so accepting the deletions only
+ * overrides the guard for those calendars.
+ */
+data class OutOfSyncWarning(
+    val missingCount: Int,
+    val message: String,
+    val slotKeys: Set<String> = emptySet()
+)
+
+/** Result of [CalendarSyncManager.connectSlot]: a calendar already used by another slot is rejected. */
+data class SlotConnectionResult(val ok: Boolean, val error: String? = null)
 
 /**
- * Two-way sync between bookings and ONE connected Android calendar.
+ * Multi-slot two-way sync between bookings and the calendars connected in Settings:
+ * one optional SHARED calendar (every booking) and one calendar per room.
  *
- * All writes go through [mutex], so UI mutations (which the repository also routes through
- * [runExclusive] / [pushBooking] / [deleteBooking]) can never race a pull. Sync-state writes are
- * additionally compare-and-set on `updatedAt`, so a concurrent edit is re-pushed instead of being
- * marked clean with a stale signature.
- *
- * Deleted bookings leave tombstones; an event whose footer id or event id matches a tombstone is
- * deleted from the calendar and never imported as a new booking.
+ * All writes go through [mutex]. Each calendar has its own link row per booking
+ * (`booking_events`), so a booking can be synced to several calendars independently, moved between
+ * rooms, and edited externally in any of them. Deleted bookings leave per-calendar tombstones
+ * (`deleted_booking_events`) plus a marker in `deleted_bookings`.
  */
 class CalendarSyncManager(
     private val store: CalendarSyncStore,
@@ -52,6 +65,7 @@ class CalendarSyncManager(
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
     private val mutex = Mutex()
+    private var legacyMigrationDone = false
 
     private val _outOfSync = MutableStateFlow<OutOfSyncWarning?>(null)
     /** Non-null when the most recent syncAll() ended in the out-of-sync guard warning. */
@@ -59,231 +73,680 @@ class CalendarSyncManager(
 
     private val reconnectMessage = "The connected calendar could not be verified. Please reconnect it in Settings."
 
-    /** Called after a booking is saved in the DB. Attempts an immediate calendar write if connected. */
-    suspend fun pushBooking(bookingId: Long): Boolean = mutex.withLock {
-        val connection = settings.calendarConnection()
-        if (!connection.isConnected) return@withLock false
-        if (!gateway.validateCalendar(connection).valid) return@withLock false
-        pushLocked(bookingId, connection)
+    private data class SlotValidation(
+        val validSlots: List<CalendarSlot>,
+        val invalidReasons: Map<String, String>
+    )
+
+    private enum class PushOutcome { DONE, INCOMPLETE_INVALID, FAILED, NOT_FOUND }
+
+    private class SyncStats {
+        var pushedWrites: Int = 0
+        var updated: Int = 0
+        var imported: Int = 0
+        var cancelled: Int = 0
+        var deletedTombstoned: Int = 0
+        var tombstoneDeleteFailures: Int = 0
+        var deletedDuplicates: Int = 0
+        var prunedMarkers: Int = 0
+        var readFailed: Boolean = false
+        var staleCleanupFailures: Int = 0
+        val failedBookingIds: HashSet<Long> = HashSet()
+        /** Bookings whose footer-matched tombstone event was deleted while a legacy unknown row existed. */
+        val legacyDeletedBookingIds: HashSet<Long> = HashSet()
     }
 
+    private data class PullResult(val warningFired: Boolean, val missingCount: Int)
+
+    // ---------------------------------------------------------------- lifecycle / slots
+
     /**
-     * Deletes a booking safely: the row delete and its tombstone are written in one transaction and
-     * the calendar event is removed best-effort. If the event cannot be deleted now, the tombstone
-     * keeps blocking the event from being re-imported until a later sync confirms it is gone.
+     * One-time copy of legacy v0.2 single-calendar links into the per-slot tables. Runs under the
+     * sync lock and is idempotent (the legacy columns are cleared after copying).
      */
-    suspend fun deleteBooking(booking: BookingEntity): Boolean = mutex.withLock {
-        val connection = settings.calendarConnection()
-        val latest = store.getBooking(booking.id) ?: booking
-        val tombstone = DeletedBookingEntity(
-            bookingId = latest.id,
-            calendarEventId = latest.calendarEventId,
-            calendarEventUid = latest.calendarEventUid,
-            deletedAt = clock(),
-            calendarId = if (connection.isConnected) connection.calendarId else null
+    suspend fun ensureLegacyMigration() = mutex.withLock { ensureLegacyMigratedLocked() }
+
+    private suspend fun ensureLegacyMigratedLocked() {
+        if (legacyMigrationDone) return
+        val shared = settings.calendarSlots().firstOrNull { it.kind == CalendarSlotKind.SHARED && it.isConnected }
+        val plan = CalendarSlotLogic.planLegacyLinkMigration(
+            sharedCalendarId = shared?.calendarId,
+            bookings = store.getAllBookings(),
+            markers = store.getTombstones(),
+            existingDeletedEvents = store.getDeletedBookingEvents()
         )
-        store.deleteBookingWithTombstone(latest.id, tombstone)
-        resolveTombstoneNow(tombstone, connection)
+        if (shared == null) {
+            // Without a connected shared slot the single-calendar links cannot be migrated yet. Do not
+            // mark the migration done; keep legacy markers alive, but preserve v0.2 markers that had
+            // no event id ("deleted while disconnected") right away as unknown-event rows.
+            if (!plan.isEmpty) store.applyLegacyLinkMigration(plan)
+            return
+        }
+        store.applyLegacyLinkMigration(plan)
+        legacyMigrationDone = true
     }
 
     /**
-     * Called when the user connects a calendar (including replacing a calendar that failed validation).
-     * Existing event links are forgotten and active bookings are queued; when the same calendar is
-     * reconnected, [pushLocked] adopts existing events by footer id instead of duplicating them.
+     * Connects/replaces one slot. Links are kept: for the same calendar they are adopted (updated in
+     * place), for a different calendar the old link is replaced without touching the old calendar.
+     * A calendar already connected to another slot is rejected instead of silently reassigning it.
      */
-    suspend fun connectCalendar(connection: CalendarConnection) = mutex.withLock {
+    suspend fun connectSlot(slot: CalendarSlot): SlotConnectionResult = mutex.withLock {
+        val conflict = CalendarSlotLogic.findCalendarConflict(settings.calendarSlots(), slot)
+        if (conflict != null) {
+            val where = if (conflict.kind == CalendarSlotKind.SHARED) {
+                "the shared calendar"
+            } else {
+                "the ${store.getUnit(conflict.unitId ?: -1L)?.name ?: "Room"} calendar"
+            }
+            return@withLock SlotConnectionResult(
+                ok = false,
+                error = "That calendar is already connected to $where. Disconnect it there first, or pick a different calendar."
+            )
+        }
         _outOfSync.value = null
-        store.clearBookingCalendarLinks()
-        settings.saveCalendarConnection(connection)
+        settings.saveCalendarSlot(slot)
+        SlotConnectionResult(ok = true)
     }
 
-    /** Disconnects the calendar and forgets event links, queuing active bookings for the next one. */
-    suspend fun resetForDisconnect() = mutex.withLock {
+    /**
+     * Removes a slot from settings only. Its event links are kept as "parked" links: they are
+     * ignored while the slot is gone, keep their calendar's deletion tombstones alive, and let a
+     * later reconnect of the same calendar adopt existing events instead of duplicating them.
+     * Events in the removed calendar are not deleted.
+     */
+    suspend fun removeSlot(slotKey: String) = mutex.withLock {
         _outOfSync.value = null
-        settings.clearCalendarConnection()
-        store.clearBookingCalendarLinks()
+        settings.removeCalendarSlot(slotKey)
     }
 
     /** Runs [block] while no push, pull or other guarded mutation is in progress (used by backup restore). */
     suspend fun <T> runExclusive(block: suspend () -> T): T = mutex.withLock { block() }
 
-    /** Checks the stored connection against the real calendar row; returns null when it is valid. */
-    suspend fun checkConnection(): String? {
-        val connection = settings.calendarConnection()
-        if (!connection.isConnected) return null
-        val validation = gateway.validateCalendar(connection)
-        return if (validation.valid) null else (validation.reason ?: reconnectMessage)
+    /** Validates every connected slot; returns slotKey -> plain-language reason for invalid ones. */
+    suspend fun checkSlotConnections(): Map<String, String> = mutex.withLock {
+        val connected = settings.calendarSlots().filter { it.isConnected }
+        validateSlots(connected).invalidReasons
     }
 
-    private suspend fun resolveTombstoneNow(tombstone: DeletedBookingEntity, connection: CalendarConnection): Boolean {
-        val eventId = tombstone.calendarEventId
-        if (eventId == null) {
-            if (tombstone.calendarId != null) {
-                // The booking was deleted while a calendar was connected and never had an event id here.
-                store.deleteTombstone(tombstone.bookingId)
-                return true
+    private suspend fun validateSlots(slots: List<CalendarSlot>): SlotValidation {
+        val valid = ArrayList<CalendarSlot>(slots.size)
+        val invalid = LinkedHashMap<String, String>()
+        for (slot in slots) {
+            val validation = gateway.validateCalendar(slot.toConnection())
+            if (validation.valid) {
+                valid.add(slot)
+            } else {
+                invalid[slot.slotKey] = validation.reason ?: reconnectMessage
             }
-            // Deleted while disconnected: keep the tombstone so a later reconnect cannot re-import it.
-            return true
         }
-        if (!connection.isConnected) return false
-        if (!gateway.validateCalendar(connection).valid) return false
-        val deleted = gateway.deleteEvent(eventId)
-        if (deleted) {
-            store.deleteTombstone(tombstone.bookingId)
-            return true
+        return SlotValidation(valid, invalid)
+    }
+
+    // ------------------------------------------------------------------ delete booking
+
+    /**
+     * Deletes a booking with per-calendar tombstones: row, its links and the per-calendar event
+     * tombstones are written in one transaction. Events are then deleted best-effort; failed or
+     * unreachable ones stay tombstoned until a valid connected slot confirms them deleted.
+     */
+    suspend fun deleteBooking(booking: BookingEntity): Boolean = mutex.withLock {
+        ensureLegacyMigratedLocked()
+        val now = clock()
+        val latest = store.getBooking(booking.id) ?: booking
+        val links = store.getBookingEventsForBooking(latest.id)
+        if (links.isEmpty()) {
+            // No calendar copy exists (or the slot was disconnected): no tombstones are left behind.
+            store.deleteBookingWithTombstones(latest.id, emptyList(), null)
+            return@withLock true
         }
-        return false
+        val deletedEvents = links.map {
+            DeletedBookingEventEntity(
+                bookingId = latest.id,
+                calendarId = it.calendarId,
+                eventId = it.eventId,
+                eventUid = it.eventUid,
+                deletedAt = now
+            )
+        }
+        val marker = DeletedBookingEntity(
+            bookingId = latest.id,
+            calendarEventId = null,
+            calendarEventUid = null,
+            deletedAt = now,
+            calendarId = null
+        )
+        store.deleteBookingWithTombstones(latest.id, deletedEvents, marker)
+
+        val connectedByCalendarId = settings.calendarSlots()
+            .filter { it.isConnected }
+            .associateBy { it.calendarId }
+        var allDeleted = true
+        for (row in deletedEvents) {
+            val slot = connectedByCalendarId[row.calendarId]
+            val canTouch = slot != null && gateway.validateCalendar(slot.toConnection()).valid
+            if (canTouch && gateway.deleteEvent(row.eventId)) {
+                store.deleteDeletedBookingEvent(row.bookingId, row.calendarId)
+            } else {
+                allDeleted = false
+            }
+        }
+        pruneMarkerIfNoEventsLeft(latest.id, SyncStats())
+        allDeleted
+    }
+
+    // --------------------------------------------------------------------- pushBooking
+
+    /** Called after a booking is saved in the DB. Pushes that booking to its valid target slots. */
+    suspend fun pushBooking(bookingId: Long): Boolean = mutex.withLock {
+        ensureLegacyMigratedLocked()
+        val allSlots = settings.calendarSlots()
+        val connected = allSlots.filter { it.isConnected }
+        if (connected.isEmpty()) return@withLock false
+        val validation = validateSlots(connected)
+        val stats = SyncStats()
+        val outcome = pushOneBooking(
+            bookingId = bookingId,
+            allSlots = allSlots,
+            connectedSlots = connected,
+            validKeys = validation.validSlots.map { it.slotKey }.toSet(),
+            invalidKeys = validation.invalidReasons.keys,
+            stats = stats
+        )
+        outcome == PushOutcome.DONE
+    }
+
+    // ------------------------------------------------------------------------ syncAll
+
+    /**
+     * @param ignoreMissingGuard explicit user override for the out-of-sync guard for every slot:
+     * when true, missing linked events are cancelled even if a slot's calendar is empty or many
+     * events are missing.
+     * @param overrideSlotKeys per-slot override (used by "Accept these deletions"): the guard is
+     * bypassed only for these slot keys, other slots keep their protection.
+     */
+    suspend fun syncAll(
+        ignoreMissingGuard: Boolean = false,
+        overrideSlotKeys: Set<String> = emptySet()
+    ): CalendarSyncReport = mutex.withLock {
+        _outOfSync.value = null
+        ensureLegacyMigratedLocked()
+        val now = clock()
+        val allSlots = settings.calendarSlots()
+        val connectedSlots = allSlots.filter { it.isConnected }
+        val connectedCalendarIds = connectedSlots.map { it.calendarId }.toSet()
+        val expiredPruned = cleanupExpiredTombstoneEvents(now, connectedCalendarIds)
+
+        if (connectedSlots.isEmpty()) {
+            val prunedMarkers = store.pruneTombstoneMarkersWithoutEvents()
+            return@withLock CalendarSyncReport(
+                connected = false,
+                prunedTombstones = prunedMarkers,
+                prunedExpiredTombstones = expiredPruned,
+                message = "No calendars connected."
+            )
+        }
+
+        val validation = validateSlots(connectedSlots)
+        val validSlots = validation.validSlots
+        val validKeys = validSlots.map { it.slotKey }.toSet()
+        val invalidKeys = validation.invalidReasons.keys
+        val stats = SyncStats()
+
+        // Phase 1: push pending bookings to every valid target slot; clean stale copies.
+        pushPhase(allSlots, connectedSlots, validKeys, invalidKeys, stats)
+
+        // Phase 2: pull each valid slot independently (an unreadable slot is skipped entirely).
+        var warningFired = false
+        var missingLinkedTotal = 0
+        val warningSlotKeys = LinkedHashSet<String>()
+        for (slot in validSlots) {
+            val overrideGuard = ignoreMissingGuard || slot.slotKey in overrideSlotKeys
+            val result = pullSlot(slot, now, overrideGuard, stats)
+            if (result.warningFired) {
+                warningFired = true
+                missingLinkedTotal += result.missingCount
+                warningSlotKeys.add(slot.slotKey)
+            }
+        }
+
+        // Legacy "deleted while disconnected" rows have no per-calendar event to observe. Once an
+        // event matching the footer id was actually deleted in a valid slot, remove the row — but
+        // only when every connected slot was healthy in this run, so a copy in an invalid or
+        // unreadable calendar can never be re-imported on reconnect.
+        if (!stats.readFailed && invalidKeys.isEmpty() && stats.legacyDeletedBookingIds.isNotEmpty()) {
+            for (bookingId in stats.legacyDeletedBookingIds) {
+                val rows = store.getDeletedBookingEventsForBooking(bookingId)
+                for (row in rows) {
+                    if (row.calendarId == CalendarSlotLogic.LEGACY_UNKNOWN_CALENDAR_ID) {
+                        store.deleteDeletedBookingEvent(row.bookingId, row.calendarId)
+                    }
+                }
+                pruneMarkerIfNoEventsLeft(bookingId, stats)
+            }
+        }
+
+        // Phase 3: propagate external edits, new imports and calendar-side cancellations to all
+        // copies. Skipped when the pull changed nothing, so an already-rewritten dirty booking (for
+        // example a renamed room while one slot needs reconnecting) is not written twice per sync.
+        if (validSlots.isNotEmpty() && (stats.updated > 0 || stats.imported > 0 || stats.cancelled > 0)) {
+            pushPhase(allSlots, connectedSlots, validKeys, invalidKeys, stats)
+        }
+
+        stats.prunedMarkers += store.pruneTombstoneMarkersWithoutEvents()
+
+        var warning: String? = null
+        if (warningFired) {
+            warning = OUT_OF_SYNC_WARNING
+            _outOfSync.value = OutOfSyncWarning(
+                missingCount = missingLinkedTotal,
+                message = OUT_OF_SYNC_WARNING,
+                slotKeys = warningSlotKeys
+            )
+        }
+        val needsReconnect = validation.invalidReasons.isNotEmpty()
+
+        val details = buildList {
+            if (stats.pushedWrites > 0) add("pushed ${stats.pushedWrites}")
+            if (stats.updated > 0) add("updated ${stats.updated} from calendar")
+            if (stats.imported > 0) add("imported ${stats.imported} new")
+            if (stats.cancelled > 0) add("cancelled ${stats.cancelled}")
+            if (stats.deletedTombstoned > 0) add("removed ${stats.deletedTombstoned} deleted event(s)")
+            if (stats.tombstoneDeleteFailures > 0) add("could not remove ${stats.tombstoneDeleteFailures} deleted event(s) yet")
+            if (stats.deletedDuplicates > 0) add("removed ${stats.deletedDuplicates} duplicate event(s)")
+            if (stats.prunedMarkers > 0) add("cleared ${stats.prunedMarkers} pending deletion(s)")
+            if (expiredPruned > 0) add("forgot $expiredPruned old deletion(s)")
+            if (stats.staleCleanupFailures > 0) add("could not remove ${stats.staleCleanupFailures} stale cop${if (stats.staleCleanupFailures == 1) "y" else "ies"}")
+            if (stats.failedBookingIds.isNotEmpty()) add("${stats.failedBookingIds.size} failed to push")
+        }
+        val summary = when {
+            details.isNotEmpty() -> "Calendar synced: ${details.joinToString(", ")}."
+            validSlots.isEmpty() -> "No calendars could be synced."
+            else -> "Calendar synced. Everything is up to date."
+        }
+        val message = buildString {
+            if (warning != null) append(warning) else append(summary)
+            if (needsReconnect) {
+                if (isNotEmpty()) append(' ')
+                append("${validation.invalidReasons.size} connected calendar${if (validation.invalidReasons.size == 1) "" else "s"} need reconnecting in Settings.")
+            }
+        }
+
+        val clean = !needsReconnect &&
+            !stats.readFailed &&
+            !warningFired &&
+            stats.failedBookingIds.isEmpty() &&
+            stats.staleCleanupFailures == 0 &&
+            stats.tombstoneDeleteFailures == 0
+        if (clean) settings.setLastSyncAt(now)
+
+        return@withLock CalendarSyncReport(
+            connected = true,
+            needsReconnect = needsReconnect,
+            needsReconnectSlots = validation.invalidReasons.keys.toList(),
+            readFailed = stats.readFailed,
+            pushed = stats.pushedWrites,
+            failedPushes = stats.failedBookingIds.size,
+            updatedFromCalendar = stats.updated,
+            importedFromCalendar = stats.imported,
+            cancelledFromCalendarDeletion = stats.cancelled,
+            deletedTombstonedEvents = stats.deletedTombstoned,
+            tombstoneDeleteFailures = stats.tombstoneDeleteFailures,
+            deletedDuplicateEvents = stats.deletedDuplicates,
+            prunedTombstones = stats.prunedMarkers,
+            prunedExpiredTombstones = expiredPruned,
+            missingLinkedEvents = missingLinkedTotal,
+            warning = warning,
+            message = message
+        )
+    }
+
+    // ------------------------------------------------------------------ tombstone helpers
+
+    /**
+     * Forgets per-calendar tombstone rows older than [TOMBSTONE_MAX_AGE_MS] whose calendar is not
+     * one of the connected slots. Rows for connected calendars are never aged out until their event
+     * is confirmed deleted; markers without any rows are pruned.
+     */
+    private suspend fun cleanupExpiredTombstoneEvents(now: Long, connectedCalendarIds: Set<Long>): Int {
+        val cutoff = now - TOMBSTONE_MAX_AGE_MS
+        return store.expireDeletedBookingEvents(cutoff, connectedCalendarIds)
+    }
+
+    private suspend fun pruneMarkerIfNoEventsLeft(bookingId: Long, stats: SyncStats) {
+        if (store.getTombstone(bookingId) == null) return
+        if (store.getDeletedBookingEventsForBooking(bookingId).isEmpty()) {
+            store.deleteTombstone(bookingId)
+            stats.prunedMarkers++
+        }
+    }
+
+    // ----------------------------------------------------------------------- push phase
+
+    private suspend fun pushPhase(
+        allSlots: List<CalendarSlot>,
+        connectedSlots: List<CalendarSlot>,
+        validKeys: Set<String>,
+        invalidKeys: Set<String>,
+        stats: SyncStats
+    ) {
+        val bookings = store.getAllBookings()
+        val linksByBooking = store.getAllBookingEvents().groupBy { it.bookingId }
+        val pendingIds = CalendarSlotLogic.pendingBookingIds(bookings, linksByBooking, allSlots)
+        for (bookingId in pendingIds) {
+            when (pushOneBooking(bookingId, allSlots, connectedSlots, validKeys, invalidKeys, stats)) {
+                PushOutcome.FAILED -> stats.failedBookingIds.add(bookingId)
+                else -> Unit
+            }
+        }
     }
 
     /**
-     * @param ignoreMissingGuard explicit user override for the out-of-sync guard: when true, missing
-     * linked events are cancelled even if the calendar is empty or many events are missing.
+     * Pushes the current revision of one booking to every valid target slot, removes copies that
+     * are no longer targets (moved room / cancelled), and clears dirty via compare-and-set on
+     * `updatedAt`. Links whose slot key is not configured at all are parked and ignored.
+     *
+     * A clean booking whose copy already carries the current signature is never rewritten. A dirty
+     * booking rewrites every target copy once (needed for room renames, where event titles change
+     * even though the booking signature is unchanged).
      */
-    suspend fun syncAll(ignoreMissingGuard: Boolean = false): CalendarSyncReport = mutex.withLock {
-        _outOfSync.value = null
-        val connection = settings.calendarConnection()
-        // Local maintenance first, so it also runs when no calendar is connected or sync cannot start.
-        val expiredPruned = pruneExpiredTombstones(connection.calendarId, clock())
-        if (!connection.isConnected) {
-            return@withLock CalendarSyncReport(
-                connected = false,
-                prunedExpiredTombstones = expiredPruned,
-                message = "Calendar not connected."
-            )
-        }
-        val validation = gateway.validateCalendar(connection)
-        if (!validation.valid) {
-            return@withLock CalendarSyncReport(
-                connected = false,
-                needsReconnect = true,
-                prunedExpiredTombstones = expiredPruned,
-                message = validation.reason ?: reconnectMessage
-            )
-        }
-        val now = clock()
+    private suspend fun pushOneBooking(
+        bookingId: Long,
+        allSlots: List<CalendarSlot>,
+        connectedSlots: List<CalendarSlot>,
+        validKeys: Set<String>,
+        invalidKeys: Set<String>,
+        stats: SyncStats
+    ): PushOutcome {
+        val allSlotKeys = allSlots.mapTo(HashSet()) { it.slotKey }
+        val connectedByKey = connectedSlots.associateBy { it.slotKey }
+        var attempts = 0
+        while (attempts < MAX_PUSH_ATTEMPTS) {
+            attempts++
+            val booking = store.getBooking(bookingId) ?: return PushOutcome.NOT_FOUND
+            val signature = BookingSync.signatureOf(booking)
+            val links = store.getBookingEventsForBooking(bookingId).associateBy { it.slotKey }
+            var failed = false
+            var incompleteInvalid = false
 
-        // 1. Push every booking that is dirty or still missing an event id.
-        var pushed = 0
-        var failed = 0
-        val pendingIds = store.getPendingForCalendarPush().map { it.id }.distinct()
-        for (bookingId in pendingIds) {
-            if (store.getBooking(bookingId) == null) continue
-            if (pushLocked(bookingId, connection)) pushed++ else failed++
-        }
+            if (booking.status == BookingStatus.CANCELLED) {
+                for ((slotKey, link) in links) {
+                    if (slotKey !in allSlotKeys) continue // parked link: ignored while its slot is gone
+                    val slot = connectedByKey[slotKey]
+                    if (slot == null) {
+                        // Slot exists but is not connected: forget the local link only.
+                        store.deleteBookingEvent(bookingId, slotKey)
+                        continue
+                    }
+                    if (link.calendarId != slot.calendarId) {
+                        // The slot now runs another calendar; the old copy is not reachable (left behind).
+                        store.deleteBookingEvent(bookingId, slotKey)
+                        continue
+                    }
+                    if (slotKey in invalidKeys) {
+                        // Keep the link so the event can be removed once the slot is valid again.
+                        incompleteInvalid = true
+                        continue
+                    }
+                    if (!gateway.deleteEvent(link.eventId)) {
+                        failed = true
+                        continue
+                    }
+                    store.deleteBookingEvent(bookingId, slotKey)
+                }
+                if (failed) return PushOutcome.FAILED
+                if (incompleteInvalid) return PushOutcome.INCOMPLETE_INVALID
+                val cas = store.clearDirtyCas(bookingId, booking.updatedAt, signature)
+                if (cas) return PushOutcome.DONE
+                continue // changed while pushing: re-read and handle the new revision
+            }
 
-        // 2. Pull. null means the provider could not be read: stop without changing anything.
-        val events = gateway.queryEvents(connection.calendarId)
-            ?: return@withLock CalendarSyncReport(
-                connected = true,
-                readFailed = true,
-                pushed = pushed,
-                failedPushes = failed,
-                prunedExpiredTombstones = expiredPruned,
-                message = "Could not read the connected calendar. Check calendar permission in Settings."
-            )
+            val targets = CalendarSlotLogic.targetSlotKeysFor(booking, connectedSlots)
+
+            // Copies in slots that still exist but are no longer targets (moved room).
+            for ((slotKey, link) in links) {
+                if (slotKey !in allSlotKeys) continue // parked link: not a stale copy
+                if (slotKey in targets) continue
+                val slot = connectedByKey[slotKey]
+                if (slot == null) {
+                    store.deleteBookingEvent(bookingId, slotKey)
+                    continue
+                }
+                if (link.calendarId != slot.calendarId) {
+                    // Slot was connected to a different calendar: drop the old local link without
+                    // deleting from the old calendar (same as after a disconnect).
+                    store.deleteBookingEvent(bookingId, slotKey)
+                    continue
+                }
+                if (slotKey in invalidKeys) {
+                    incompleteInvalid = true
+                    continue
+                }
+                if (!gateway.deleteEvent(link.eventId)) {
+                    failed = true
+                    stats.staleCleanupFailures++
+                    continue
+                }
+                store.deleteBookingEvent(bookingId, slotKey)
+            }
+
+            // Target copies.
+            val unitName = booking.unitId?.let { store.getUnit(it)?.name }
+            for (slotKey in targets) {
+                val slot = connectedByKey[slotKey] ?: continue
+                val link = links[slotKey]
+                if (!booking.dirty && link != null && link.calendarId == slot.calendarId &&
+                    link.syncedSignature == signature
+                ) {
+                    continue // clean and already current: no redundant calendar write
+                }
+                if (slotKey !in validKeys) {
+                    incompleteInvalid = true
+                    continue
+                }
+                val existingEventId: Long? = if (link != null && link.calendarId == slot.calendarId) {
+                    link.eventId
+                } else {
+                    gateway.findEventByBookingId(slot.calendarId, bookingId)?.eventId
+                }
+                val ref = gateway.upsertEvent(slot.calendarId, booking, unitName, existingEventId)
+                if (ref == null) {
+                    failed = true
+                    continue
+                }
+                store.upsertBookingEvent(
+                    BookingEventEntity(
+                        bookingId = bookingId,
+                        slotKey = slotKey,
+                        calendarId = slot.calendarId,
+                        eventId = ref.eventId,
+                        eventUid = ref.eventUid,
+                        syncedSignature = signature
+                    )
+                )
+                stats.pushedWrites++
+            }
+
+            if (failed) return PushOutcome.FAILED
+            if (incompleteInvalid) return PushOutcome.INCOMPLETE_INVALID
+            val cas = store.clearDirtyCas(bookingId, booking.updatedAt, signature)
+            if (cas) return PushOutcome.DONE
+            // A newer revision exists: loop and push it as well.
+        }
+        return PushOutcome.FAILED
+    }
+
+    // ----------------------------------------------------------------------- pull phase
+
+    private data class ParsedEvent(val event: CalendarEvent, val parsed: ParsedDescription)
+
+    /**
+     * Pulls one valid connected slot. Returns whether the out-of-sync guard fired for this slot.
+     * A null queryEvents result skips the whole slot: no cancellations, duplicate cleanup or
+     * tombstone cleanup happen for an unreadable calendar.
+     */
+    private suspend fun pullSlot(
+        slot: CalendarSlot,
+        now: Long,
+        overrideMissingGuard: Boolean,
+        stats: SyncStats
+    ): PullResult {
+        val events = gateway.queryEvents(slot.calendarId)
+        if (events == null) {
+            stats.readFailed = true
+            return PullResult(false, 0)
+        }
 
         val bookings = store.getAllBookings().associateBy { it.id }.toMutableMap()
         val units = store.getUnits()
         val activeUnitNames = units.filter { it.isActive }.map { it.name }
-        val tombstones = store.getTombstones().associateBy { it.bookingId }
-        val tombstoneByEventId = tombstones.values
-            .mapNotNull { tombstone -> tombstone.calendarEventId?.let { it to tombstone } }
-            .toMap()
+        val slotLinkList = store.getBookingEventsForSlot(slot.slotKey)
+        val slotLinks = slotLinkList.associateBy { it.bookingId }
+        val linksByEventId = slotLinks.values.associateBy { it.eventId }
+        val markers = store.getTombstones().associateBy { it.bookingId }
 
-        data class ParsedEvent(val event: CalendarEvent, val parsed: ParsedDescription)
+        val presentEventIds = events.mapTo(HashSet()) { it.eventId }
+
+        // Per-calendar tombstone rows whose event is still present keep their event matched as a
+        // tombstone. Rows whose event is absent can only be confirmed gone when the read is
+        // trustworthy: a zero-event read while this calendar still has pending tombstone rows is
+        // skipped entirely, and a partial read never confirms more than a small minority of rows.
+        val deletedRows = store.getDeletedBookingEventsForCalendar(slot.calendarId)
+        val deletedRowsByEventId = HashMap<Long, DeletedBookingEventEntity>()
+        val absentRows = ArrayList<DeletedBookingEventEntity>()
+        for (row in deletedRows) {
+            if (row.eventId in presentEventIds) {
+                deletedRowsByEventId[row.eventId] = row
+            } else {
+                absentRows.add(row)
+            }
+        }
+        if (absentRows.isNotEmpty()) {
+            val linkedInSlot = slotLinkList.count { it.slotKey == slot.slotKey && it.calendarId == slot.calendarId }
+            val zeroEventsSuspicion = events.isEmpty()
+            val partialReadSuspicion = absentRows.size > 1 && absentRows.size * 4 > (linkedInSlot + deletedRows.size)
+            if (!zeroEventsSuspicion && !partialReadSuspicion) {
+                for (row in absentRows) {
+                    store.deleteDeletedBookingEvent(row.bookingId, slot.calendarId)
+                    pruneMarkerIfNoEventsLeft(row.bookingId, stats)
+                }
+            }
+        }
 
         val parsedEvents = events.map { ParsedEvent(it, BookingSync.parseDescription(it.description)) }
 
-        // A. Events whose footer id OR event id belongs to a deleted booking are never imported.
-        val tombstoneForEvent = HashMap<Long, DeletedBookingEntity>()
+        // A. Tombstone events: footer id of a tombstoned booking, or this calendar's deletion rows.
+        val tombstoneBookingForEvent = HashMap<Long, Long>()
+        val tombstoneRowForEvent = HashMap<Long, DeletedBookingEventEntity>()
         val candidateEvents = ArrayList<ParsedEvent>(parsedEvents.size)
         for (entry in parsedEvents) {
-            val tombstone = entry.parsed.bookingId?.let { tombstones[it] } ?: tombstoneByEventId[entry.event.eventId]
-            if (tombstone != null) {
-                tombstoneForEvent[entry.event.eventId] = tombstone
+            val eventId = entry.event.eventId
+            val deletedRow = deletedRowsByEventId[eventId]
+            val footerBookingId = entry.parsed.bookingId
+            if (deletedRow != null) {
+                tombstoneBookingForEvent[eventId] = deletedRow.bookingId
+                tombstoneRowForEvent[eventId] = deletedRow
+            } else if (footerBookingId != null && markers.containsKey(footerBookingId)) {
+                tombstoneBookingForEvent[eventId] = footerBookingId
             } else {
                 candidateEvents.add(entry)
             }
         }
+        val handledTombstoneEventIds = HashSet<Long>()
+        for ((eventId, bookingId) in tombstoneBookingForEvent) {
+            if (gateway.deleteEvent(eventId)) {
+                stats.deletedTombstoned++
+                tombstoneRowForEvent[eventId]?.let { row ->
+                    store.deleteDeletedBookingEvent(row.bookingId, slot.calendarId)
+                }
+                // A legacy unknown-event row is cleared once an event for this booking id was
+                // actually deleted in a valid slot (finalized after every slot was pulled cleanly).
+                if (store.getDeletedBookingEventsForBooking(bookingId).any {
+                        it.calendarId == CalendarSlotLogic.LEGACY_UNKNOWN_CALENDAR_ID
+                    }
+                ) {
+                    stats.legacyDeletedBookingIds.add(bookingId)
+                }
+                pruneMarkerIfNoEventsLeft(bookingId, stats)
+            } else {
+                stats.tombstoneDeleteFailures++
+            }
+            handledTombstoneEventIds.add(eventId)
+        }
 
-        // B. Group by footer id to find duplicate events per booking / per unknown footer id.
+        // B. Duplicate footer ids within this slot.
         val byFooter = LinkedHashMap<Long, MutableList<ParsedEvent>>()
         val noFooter = ArrayList<ParsedEvent>()
         for (entry in candidateEvents) {
             val footerId = entry.parsed.bookingId
             if (footerId != null) byFooter.getOrPut(footerId) { mutableListOf() }.add(entry) else noFooter.add(entry)
         }
-
         val deleteAsExtra = HashSet<Long>()
         val deleteAsStray = HashSet<Long>()
+        val leaveUntouched = HashSet<Long>()
 
         for ((footerId, group) in byFooter) {
             val booking = bookings[footerId]
             when {
-                booking == null -> {
-                    // Unknown footer id: keep the first event for import, delete duplicates.
-                    group.drop(1).forEach { deleteAsExtra.add(it.event.eventId) }
-                }
+                booking == null -> group.drop(1).forEach { deleteAsExtra.add(it.event.eventId) }
                 booking.status == BookingStatus.CANCELLED ->
                     group.forEach { deleteAsStray.add(it.event.eventId) }
-                else -> {
-                    val keeper = group.firstOrNull { it.event.eventId == booking.calendarEventId } ?: group.first()
+                CalendarSlotLogic.isTargetForSlot(booking, slot) -> {
+                    val linkedEventId = slotLinks[booking.id]?.eventId
+                    val keeper = group.firstOrNull { it.event.eventId == linkedEventId } ?: group.first()
                     group.forEach { if (it.event.eventId != keeper.event.eventId) deleteAsExtra.add(it.event.eventId) }
                 }
+                else -> group.forEach { leaveUntouched.add(it.event.eventId) } // slot is not a target
             }
         }
-        val cancelledEventIds = bookings.values
-            .filter { it.status == BookingStatus.CANCELLED }
-            .mapNotNull { it.calendarEventId }
-            .toSet()
-        for (entry in noFooter) {
-            if (entry.event.eventId in cancelledEventIds) deleteAsStray.add(entry.event.eventId)
-        }
 
-        val eventIds = mutableSetOf<Long>()
-        var updated = 0
-        var imported = 0
-        var deletedTombstoned = 0
-        var tombstoneDeleteFailures = 0
-        var deletedDuplicates = 0
+        val eventIds = HashSet<Long>()
 
         // C. Process events in calendar order (DTSTART ascending).
         for (entry in parsedEvents) {
             val event = entry.event
             val parsed = entry.parsed
             val eventId = event.eventId
-            val start = event.startEpochDay
-            val end = if (event.endEpochDay > start) event.endEpochDay else start + 1
+            if (eventId in handledTombstoneEventIds) continue
 
-            val tombstone = tombstoneForEvent[eventId]
-            if (tombstone != null) {
+            if (eventId in deleteAsExtra) {
+                if (gateway.deleteEvent(eventId)) stats.deletedDuplicates++
+                continue
+            }
+            if (eventId in deleteAsStray) {
                 if (gateway.deleteEvent(eventId)) {
-                    store.deleteTombstone(tombstone.bookingId)
-                    deletedTombstoned++
-                } else {
-                    tombstoneDeleteFailures++
+                    stats.deletedDuplicates++
+                    val cancelledBooking = parsed.bookingId?.let { bookings[it] }
+                        ?: linksByEventId[eventId]?.let { bookings[it.bookingId] }
+                    if (cancelledBooking != null) store.deleteBookingEvent(cancelledBooking.id, slot.slotKey)
                 }
                 continue
             }
-            if (eventId in deleteAsExtra || eventId in deleteAsStray) {
-                if (gateway.deleteEvent(eventId)) deletedDuplicates++
-                continue
-            }
+            if (eventId in leaveUntouched) continue
+
+            val start = event.startEpochDay
+            val end = if (event.endEpochDay > start) event.endEpochDay else start + 1
 
             val existing = parsed.bookingId?.let { bookings[it] }
-                ?: bookings.values.firstOrNull { it.calendarEventId == eventId }
-
-            if (existing != null && existing.status == BookingStatus.CANCELLED) {
-                // Stray event pointing at a cancelled booking: delete it, never resurrect.
-                if (gateway.deleteEvent(eventId)) deletedDuplicates++
-                continue
-            }
-
-            eventIds.add(eventId)
+                ?: linksByEventId[eventId]?.let { bookings[it.bookingId] }
 
             if (existing != null) {
-                // A pending local edit must win over the stale calendar copy.
+                if (existing.status == BookingStatus.CANCELLED) {
+                    // Stray event pointing at a cancelled booking: delete it, never resurrect.
+                    if (gateway.deleteEvent(eventId)) {
+                        stats.deletedDuplicates++
+                        store.deleteBookingEvent(existing.id, slot.slotKey)
+                    }
+                    continue
+                }
+                if (!CalendarSlotLogic.isTargetForSlot(existing, slot)) {
+                    // Same footer id in a calendar this booking does not belong to: leave untouched.
+                    continue
+                }
+
+                eventIds.add(eventId)
+
+                // A pending local edit must win over the calendar copies until phase 3 pushes it.
                 if (existing.dirty) continue
 
                 val title = BookingSync.parseTitle(event.title, activeUnitNames, event.status)
@@ -298,14 +761,26 @@ class CalendarSyncManager(
                     adults = parsed.adults ?: existing.adults,
                     children = parsed.children ?: existing.children,
                     source = parsed.source ?: existing.source,
-                    // Missing human lines keep the existing values instead of blanking them.
+                    // Missing human lines keep existing values instead of blanking them.
                     phone = parsed.phone ?: existing.phone,
                     notes = parsed.notes ?: existing.notes
                 ).normalized()
-                val signature = snapshot.signature()
-                val semanticsChanged = signature != existing.lastSyncedSignature
-                val idsChanged = existing.calendarEventId != eventId || existing.calendarEventUid != event.uid
-                if (semanticsChanged || idsChanged) {
+                val eventSignature = snapshot.signature()
+                val currentSignature = BookingSync.signatureOf(existing)
+                val link = slotLinks[existing.id]
+
+                if (eventSignature == currentSignature) {
+                    // Equal: only make sure this slot has a link row with the current event id/uid.
+                    if (link == null || link.calendarId != slot.calendarId || link.eventId != eventId ||
+                        link.eventUid != event.uid || link.syncedSignature != eventSignature
+                    ) {
+                        store.upsertBookingEvent(
+                            BookingEventEntity(existing.id, slot.slotKey, slot.calendarId, eventId, event.uid, eventSignature)
+                        )
+                    }
+                } else {
+                    // External edit in this calendar: apply to the booking, mark dirty so the other
+                    // target copies are updated in phase 3, and record this copy as already current.
                     val updatedBooking = existing.copy(
                         guestName = snapshot.guestName,
                         checkInEpochDay = snapshot.checkInEpochDay,
@@ -318,32 +793,40 @@ class CalendarSyncManager(
                         source = snapshot.source,
                         phone = snapshot.phone,
                         notes = snapshot.notes,
-                        calendarEventId = eventId,
-                        calendarEventUid = event.uid,
-                        dirty = false,
-                        lastSyncedSignature = signature,
-                        updatedAt = if (semanticsChanged) now else existing.updatedAt
+                        lastSyncedSignature = eventSignature,
+                        dirty = true,
+                        updatedAt = now
                     )
                     store.updateBooking(updatedBooking)
-                    bookings[updatedBooking.id] = updatedBooking
-                    if (semanticsChanged) updated++
+                    bookings[existing.id] = updatedBooking
+                    store.upsertBookingEvent(
+                        BookingEventEntity(existing.id, slot.slotKey, slot.calendarId, eventId, event.uid, eventSignature)
+                    )
+                    stats.updated++
                 }
                 continue
             }
 
             // D. Unknown event: import as a new booking.
+            eventIds.add(eventId)
             val title = BookingSync.parseTitle(event.title, activeUnitNames, event.status)
-            val suffix = title.unitSuffix
-            val isWholeVilla = suffix == null || suffix.equals(BookingSync.WHOLE_VILLA, ignoreCase = true)
-            val resolvedUnitId = if (isWholeVilla) {
-                null
-            } else {
-                units.firstOrNull { it.isActive && it.name.trim().equals(suffix, ignoreCase = true) }?.id
-            }
             var notes = parsed.notes.orEmpty()
-            if (!isWholeVilla && resolvedUnitId == null) {
-                val noteLine = "Calendar room \"$suffix\" did not match a room, so it was saved as Whole Villa."
-                notes = if (notes.isBlank()) noteLine else "$notes $noteLine"
+            val resolvedUnitId: Long?
+            if (slot.kind == CalendarSlotKind.ROOM) {
+                // The room calendar wins: everything created there belongs to that room, whatever the title says.
+                resolvedUnitId = slot.unitId
+            } else {
+                val suffix = title.unitSuffix
+                val isWholeVilla = suffix == null || suffix.equals(BookingSync.WHOLE_VILLA, ignoreCase = true)
+                resolvedUnitId = if (isWholeVilla) {
+                    null
+                } else {
+                    units.firstOrNull { it.isActive && it.name.trim().equals(suffix, ignoreCase = true) }?.id
+                }
+                if (!isWholeVilla && resolvedUnitId == null) {
+                    val noteLine = "Calendar room \"$suffix\" did not match a room, so it was saved as Whole Villa."
+                    notes = if (notes.isBlank()) noteLine else "$notes $noteLine"
+                }
             }
             val snapshot = SyncSnapshot(
                 guestName = title.guestName,
@@ -355,11 +838,11 @@ class CalendarSyncManager(
                 advanceAmount = parsed.advanceAmount ?: 0L,
                 adults = parsed.adults ?: 1,
                 children = parsed.children ?: 0,
-                // Events not created by Homestay Diary always arrive with source "Other".
                 source = BookingSource.OTHER,
                 phone = parsed.phone ?: "",
                 notes = notes
             ).normalized()
+            val eventSignature = snapshot.signature()
             val newBooking = BookingEntity(
                 unitId = snapshot.unitId,
                 guestName = snapshot.guestName,
@@ -373,160 +856,50 @@ class CalendarSyncManager(
                 source = snapshot.source,
                 status = snapshot.status,
                 notes = snapshot.notes,
-                calendarEventId = eventId,
-                calendarEventUid = event.uid,
+                calendarEventId = null,
+                calendarEventUid = null,
                 createdAt = now,
                 updatedAt = now,
                 dirty = false,
-                lastSyncedSignature = snapshot.signature()
+                lastSyncedSignature = eventSignature
             )
             val newId = store.insertBooking(newBooking)
             // Belt and braces: an automatically assigned id must never stay suppressed by an old tombstone.
             if (store.getTombstone(newId) != null) store.deleteTombstone(newId)
+            store.upsertBookingEvent(
+                BookingEventEntity(newId, slot.slotKey, slot.calendarId, eventId, event.uid, eventSignature)
+            )
             bookings[newId] = newBooking.copy(id = newId)
-            imported++
+            stats.imported++
         }
 
-        // E. Prune tombstones whose event is confirmed gone from this same calendar.
-        var prunedTombstones = 0
-        val matchedTombstoneIds = tombstoneForEvent.values.map { it.bookingId }.toSet()
-        for (tombstone in store.getTombstones()) {
-            if (tombstone.bookingId in matchedTombstoneIds) continue // event still existed; delete succeeded (already pruned) or failed (keep)
-            if (tombstone.calendarId != null && tombstone.calendarId == connection.calendarId) {
-                store.deleteTombstone(tombstone.bookingId)
-                prunedTombstones++
+        // D2. Calendar-side deletion for this slot, guarded against an empty or partial calendar.
+        val currentSlotLinks = store.getBookingEventsForSlot(slot.slotKey).associateBy { it.bookingId }
+        val linkedPairs = bookings.values.mapNotNull { booking ->
+            if (booking.status == BookingStatus.CANCELLED || booking.dirty) return@mapNotNull null
+            if (!CalendarSlotLogic.isTargetForSlot(booking, slot)) return@mapNotNull null
+            val link = currentSlotLinks[booking.id] ?: return@mapNotNull null
+            if (link.calendarId != slot.calendarId) return@mapNotNull null
+            booking to link
+        }
+        val missing = linkedPairs.filter { (_, link) -> link.eventId !in eventIds }
+        if (missing.isEmpty()) return PullResult(false, 0)
+
+        val emptyCalendarSuspicion = linkedPairs.isNotEmpty() && eventIds.isEmpty()
+        val massMissingSuspicion = missing.size > 1 && missing.size * 4 > linkedPairs.size
+        if ((emptyCalendarSuspicion || massMissingSuspicion) && !overrideMissingGuard) {
+            return PullResult(true, missing.size)
+        }
+
+        for ((booking, _) in missing) {
+            // CAS on updatedAt: only an unedited, clean booking is cancelled here. Its copies in other
+            // calendars are removed by phase 3 (cancelled bookings target no slots).
+            if (store.cancelBookingCas(booking.id, booking.updatedAt, now)) {
+                bookings[booking.id] = booking.copy(status = BookingStatus.CANCELLED, dirty = true, updatedAt = now)
+                stats.cancelled++
             }
         }
-
-        // F. Calendar-side deletions, with a guard against a momentarily empty or partial calendar.
-        val linked = bookings.values.filter {
-            it.status != BookingStatus.CANCELLED && it.calendarEventId != null && !it.dirty
-        }
-        val missing = linked.filter { it.calendarEventId !in eventIds }
-        var warning: String? = null
-        var missingLinked = 0
-        var cancelled = 0
-        if (missing.isNotEmpty()) {
-            val emptyCalendarSuspicion = linked.isNotEmpty() && eventIds.isEmpty()
-            val massMissingSuspicion = missing.size > 1 && missing.size * 4 > linked.size
-            if ((emptyCalendarSuspicion || massMissingSuspicion) && !ignoreMissingGuard) {
-                warning = OUT_OF_SYNC_WARNING
-                missingLinked = missing.size
-                _outOfSync.value = OutOfSyncWarning(missingCount = missingLinked, message = OUT_OF_SYNC_WARNING)
-            } else {
-                for (booking in missing) {
-                    val cancelledBooking = booking.copy(
-                        status = BookingStatus.CANCELLED,
-                        calendarEventId = null,
-                        calendarEventUid = null,
-                        dirty = false
-                    )
-                    val signature = BookingSync.snapshotOf(cancelledBooking).signature()
-                    if (store.markCancelledFromCalendarCas(booking.id, booking.updatedAt, now, signature)) {
-                        bookings[booking.id] = cancelledBooking.copy(
-                            updatedAt = now,
-                            lastSyncedSignature = signature
-                        )
-                        cancelled++
-                    }
-                }
-            }
-        }
-
-        val details = buildList {
-            if (pushed > 0) add("pushed $pushed")
-            if (updated > 0) add("updated $updated from calendar")
-            if (imported > 0) add("imported $imported new")
-            if (cancelled > 0) add("cancelled $cancelled")
-            if (deletedTombstoned > 0) add("removed $deletedTombstoned deleted event(s)")
-            if (tombstoneDeleteFailures > 0) add("could not remove $tombstoneDeleteFailures deleted event(s) yet")
-            if (deletedDuplicates > 0) add("removed $deletedDuplicates duplicate event(s)")
-            if (prunedTombstones > 0) add("cleared $prunedTombstones pending deletion(s)")
-            if (expiredPruned > 0) add("forgot $expiredPruned old deletion(s)")
-            if (failed > 0) add("$failed failed to push")
-        }
-        val summary = if (details.isEmpty()) "Calendar synced. Everything is up to date." else "Calendar synced: ${details.joinToString(", ")}."
-        val message = if (warning != null) {
-            if (failed > 0) "$warning ($failed booking(s) could not be pushed.)" else warning
-        } else {
-            settings.setLastSyncAt(now)
-            summary
-        }
-
-        return CalendarSyncReport(
-            connected = true,
-            pushed = pushed,
-            failedPushes = failed,
-            updatedFromCalendar = updated,
-            importedFromCalendar = imported,
-            cancelledFromCalendarDeletion = cancelled,
-            deletedTombstonedEvents = deletedTombstoned,
-            tombstoneDeleteFailures = tombstoneDeleteFailures,
-            deletedDuplicateEvents = deletedDuplicates,
-            prunedTombstones = prunedTombstones,
-            prunedExpiredTombstones = expiredPruned,
-            missingLinkedEvents = missingLinked,
-            warning = warning,
-            message = message
-        )
-    }
-
-    /**
-     * Forgets local tombstones older than [TOMBSTONE_MAX_AGE_MS] that do not belong to the currently
-     * connected calendar. Tombstones for the connected calendar are never aged out here because the
-     * event may still exist there and has not been confirmed deleted yet.
-     */
-    private suspend fun pruneExpiredTombstones(connectedCalendarId: Long, now: Long): Int {
-        val cutoff = now - TOMBSTONE_MAX_AGE_MS
-        var pruned = 0
-        for (tombstone in store.getTombstones()) {
-            if (tombstone.deletedAt >= cutoff) continue
-            if (tombstone.calendarId == connectedCalendarId) continue
-            store.deleteTombstone(tombstone.bookingId)
-            pruned++
-        }
-        return pruned
-    }
-
-    /**
-     * Pushes the current revision of one booking. The sync-state write is CAS on `updatedAt`: if the
-     * booking changed while the slow calendar write was in flight, the newer revision is pushed again.
-     */
-    private suspend fun pushLocked(bookingId: Long, connection: CalendarConnection): Boolean {
-        var attempts = 0
-        while (attempts < MAX_PUSH_ATTEMPTS) {
-            attempts++
-            val booking = store.getBooking(bookingId) ?: return false
-            val signature = BookingSync.signatureOf(booking)
-
-            if (booking.status == BookingStatus.CANCELLED) {
-                val eventId = booking.calendarEventId
-                if (eventId != null && !gateway.deleteEvent(eventId)) return false
-                val cas = store.updateSyncStateCas(booking.id, booking.updatedAt, null, null, signature)
-                if (cas) return true
-                continue // changed while deleting: re-read and handle the new revision
-            }
-
-            // After a disconnect (or on a reconnected calendar) an event may already exist without us
-            // knowing its id. Adopt it by footer id so syncing never duplicates events.
-            val eventBooking = if (booking.calendarEventId == null) {
-                val existing = gateway.findEventByBookingId(connection.calendarId, booking.id)
-                if (existing != null) {
-                    booking.copy(calendarEventId = existing.eventId, calendarEventUid = existing.eventUid)
-                } else {
-                    booking
-                }
-            } else {
-                booking
-            }
-
-            val unitName = eventBooking.unitId?.let { store.getUnit(it)?.name }
-            val ref = gateway.upsertEvent(connection.calendarId, eventBooking, unitName) ?: return false
-            val cas = store.updateSyncStateCas(booking.id, booking.updatedAt, ref.eventId, ref.eventUid, signature)
-            if (cas) return true
-            // Else: a newer revision exists in the DB; loop and push it as well.
-        }
-        return false
+        return PullResult(false, 0)
     }
 
     companion object {

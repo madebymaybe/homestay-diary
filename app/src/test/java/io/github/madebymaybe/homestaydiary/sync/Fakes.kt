@@ -2,7 +2,9 @@ package io.github.madebymaybe.homestaydiary.sync
 
 import io.github.madebymaybe.homestaydiary.data.BackupData
 import io.github.madebymaybe.homestaydiary.data.BookingEntity
+import io.github.madebymaybe.homestaydiary.data.BookingEventEntity
 import io.github.madebymaybe.homestaydiary.data.DeletedBookingEntity
+import io.github.madebymaybe.homestaydiary.data.DeletedBookingEventEntity
 import io.github.madebymaybe.homestaydiary.data.ExternalBlockEntity
 import io.github.madebymaybe.homestaydiary.data.IcalFeedEntity
 import io.github.madebymaybe.homestaydiary.data.UnitEntity
@@ -11,23 +13,28 @@ import io.github.madebymaybe.homestaydiary.domain.BookingStatus
 /** Shared in-memory fakes for pure-JVM tests of the sync, source and restore logic. */
 
 class FakeSyncSettings(
-    connection: CalendarConnection = CalendarConnection(),
+    slots: List<CalendarSlot> = emptyList(),
     property: String = "Test Homestay"
 ) : SyncSettingsProvider {
-    var connection: CalendarConnection = connection
+    var slots: List<CalendarSlot> = slots.toList()
     var lastSync: Long = 0L
     var lastRun: Long = 0L
     var deviceIds: Set<Long> = emptySet()
     var property: String = property
 
-    override fun calendarConnection(): CalendarConnection = connection
-    override fun saveCalendarConnection(connection: CalendarConnection) {
-        this.connection = connection
-        deviceIds = deviceIds - connection.calendarId
+    private fun connectedIds(): Set<Long> = slots.filter { it.isConnected }.map { it.calendarId }.toSet()
+
+    override fun calendarSlots(): List<CalendarSlot> = slots
+
+    override fun saveCalendarSlot(slot: CalendarSlot) {
+        // A calendar can only belong to one slot: never silently reassign it from another slot.
+        if (CalendarSlotLogic.findCalendarConflict(slots, slot) != null) return
+        slots = slots.filter { it.slotKey != slot.slotKey } + slot
+        deviceIds = deviceIds - connectedIds()
     }
 
-    override fun clearCalendarConnection() {
-        connection = CalendarConnection()
+    override fun removeCalendarSlot(slotKey: String) {
+        slots = slots.filter { it.slotKey != slotKey }
     }
 
     override fun lastSyncAt(): Long = lastSync
@@ -42,7 +49,7 @@ class FakeSyncSettings(
 
     override fun deviceSourceCalendarIds(): Set<Long> = deviceIds
     override fun setDeviceSourceCalendarIds(ids: Set<Long>) {
-        deviceIds = ids - connection.calendarId
+        deviceIds = ids - connectedIds()
     }
 
     override fun propertyName(): String = property
@@ -54,7 +61,9 @@ class FakeSyncSettings(
 class InMemoryCalendarSyncStore : CalendarSyncStore {
     val bookings = LinkedHashMap<Long, BookingEntity>()
     val units = LinkedHashMap<Long, UnitEntity>()
+    val bookingEvents = LinkedHashMap<Pair<Long, String>, BookingEventEntity>()
     val tombstones = LinkedHashMap<Long, DeletedBookingEntity>()
+    val deletedEvents = LinkedHashMap<Pair<Long, Long>, DeletedBookingEventEntity>()
     private var nextId: Long = 1L
 
     fun seedUnit(unit: UnitEntity): InMemoryCalendarSyncStore {
@@ -68,10 +77,22 @@ class InMemoryCalendarSyncStore : CalendarSyncStore {
         return this
     }
 
+    fun seedBookingEvent(link: BookingEventEntity): InMemoryCalendarSyncStore {
+        bookingEvents[link.bookingId to link.slotKey] = link
+        return this
+    }
+
     fun seedTombstone(tombstone: DeletedBookingEntity): InMemoryCalendarSyncStore {
         tombstones[tombstone.bookingId] = tombstone
         return this
     }
+
+    fun seedDeletedEvent(row: DeletedBookingEventEntity): InMemoryCalendarSyncStore {
+        deletedEvents[row.bookingId to row.calendarId] = row
+        return this
+    }
+
+    fun linksOf(bookingId: Long): List<BookingEventEntity> = bookingEvents.values.filter { it.bookingId == bookingId }
 
     override suspend fun getBooking(id: Long): BookingEntity? = bookings[id]
 
@@ -92,93 +113,137 @@ class InMemoryCalendarSyncStore : CalendarSyncStore {
 
     override suspend fun getUnit(id: Long): UnitEntity? = units[id]
 
-    override suspend fun getPendingForCalendarPush(): List<BookingEntity> =
-        bookings.values.filter { it.dirty || (it.calendarEventId == null && it.status != BookingStatus.CANCELLED) }
-
-    override suspend fun updateSyncStateCas(
-        id: Long,
-        seenUpdatedAt: Long,
-        eventId: Long?,
-        eventUid: String?,
-        signature: String?
-    ): Boolean {
+    override suspend fun clearDirtyCas(id: Long, seenUpdatedAt: Long, signature: String?): Boolean {
         val current = bookings[id] ?: return false
         if (current.updatedAt != seenUpdatedAt) return false
-        bookings[id] = current.copy(
-            calendarEventId = eventId,
-            calendarEventUid = eventUid,
-            dirty = false,
-            lastSyncedSignature = signature
-        )
+        bookings[id] = current.copy(dirty = false, lastSyncedSignature = signature)
         return true
     }
 
-    override suspend fun markCancelledFromCalendarCas(
-        id: Long,
-        seenUpdatedAt: Long,
-        updatedAt: Long,
-        signature: String?
-    ): Boolean {
+    override suspend fun cancelBookingCas(id: Long, seenUpdatedAt: Long, updatedAt: Long): Boolean {
         val current = bookings[id] ?: return false
         if (current.updatedAt != seenUpdatedAt || current.dirty) return false
-        bookings[id] = current.copy(
-            status = BookingStatus.CANCELLED,
-            calendarEventId = null,
-            calendarEventUid = null,
-            dirty = false,
-            lastSyncedSignature = signature,
-            updatedAt = updatedAt
-        )
+        bookings[id] = current.copy(status = BookingStatus.CANCELLED, dirty = true, updatedAt = updatedAt)
         return true
+    }
+
+    override suspend fun getAllBookingEvents(): List<BookingEventEntity> = bookingEvents.values.toList()
+
+    override suspend fun getBookingEventsForBooking(bookingId: Long): List<BookingEventEntity> =
+        bookingEvents.values.filter { it.bookingId == bookingId }
+
+    override suspend fun getBookingEventsForSlot(slotKey: String): List<BookingEventEntity> =
+        bookingEvents.values.filter { it.slotKey == slotKey }
+
+    override suspend fun upsertBookingEvent(link: BookingEventEntity) {
+        bookingEvents[link.bookingId to link.slotKey] = link
+    }
+
+    override suspend fun deleteBookingEvent(bookingId: Long, slotKey: String) {
+        bookingEvents.remove(bookingId to slotKey)
+    }
+
+    override suspend fun clearBookingEventsForSlot(slotKey: String) {
+        bookingEvents.keys.removeAll { it.second == slotKey }
     }
 
     override suspend fun getTombstones(): List<DeletedBookingEntity> = tombstones.values.toList()
 
     override suspend fun getTombstone(bookingId: Long): DeletedBookingEntity? = tombstones[bookingId]
 
-    override suspend fun upsertTombstone(tombstone: DeletedBookingEntity) {
-        tombstones[tombstone.bookingId] = tombstone
-    }
-
     override suspend fun deleteTombstone(bookingId: Long) {
         tombstones.remove(bookingId)
     }
 
-    override suspend fun deleteBookingWithTombstone(bookingId: Long, tombstone: DeletedBookingEntity) {
-        bookings.remove(bookingId)
-        tombstones[tombstone.bookingId] = tombstone
+    override suspend fun getDeletedBookingEvents(): List<DeletedBookingEventEntity> = deletedEvents.values.toList()
+
+    override suspend fun getDeletedBookingEventsForBooking(bookingId: Long): List<DeletedBookingEventEntity> =
+        deletedEvents.values.filter { it.bookingId == bookingId }
+
+    override suspend fun getDeletedBookingEventsForCalendar(calendarId: Long): List<DeletedBookingEventEntity> =
+        deletedEvents.values.filter { it.calendarId == calendarId }
+
+    override suspend fun deleteDeletedBookingEvent(bookingId: Long, calendarId: Long) {
+        deletedEvents.remove(bookingId to calendarId)
     }
 
-    override suspend fun clearBookingCalendarLinks() {
-        for ((id, booking) in bookings.toList()) {
-            bookings[id] = booking.copy(
-                calendarEventId = null,
-                calendarEventUid = null,
-                lastSyncedSignature = null,
-                dirty = booking.status != BookingStatus.CANCELLED
-            )
+    override suspend fun expireDeletedBookingEvents(cutoff: Long, connectedCalendarIds: Set<Long>): Int {
+        val before = deletedEvents.size
+        deletedEvents.entries.removeAll { (_, row) ->
+            row.calendarId !in connectedCalendarIds && row.deletedAt < cutoff
         }
+        return before - deletedEvents.size
+    }
+
+    override suspend fun pruneTombstoneMarkersWithoutEvents(): Int {
+        val withEvents = deletedEvents.keys.map { it.first }.toSet()
+        val before = tombstones.size
+        // Keep markers that still carry unmigrated v0.2 legacy columns; they are not orphans yet.
+        tombstones.entries.removeAll { (id, marker) ->
+            id !in withEvents &&
+                marker.calendarEventId == null &&
+                marker.calendarEventUid == null &&
+                marker.calendarId == null
+        }
+        return before - tombstones.size
+    }
+
+    override suspend fun deleteBookingWithTombstones(
+        bookingId: Long,
+        deletedEvents: List<DeletedBookingEventEntity>,
+        marker: DeletedBookingEntity?
+    ) {
+        bookings.remove(bookingId)
+        bookingEvents.keys.removeAll { it.first == bookingId }
+        for (row in deletedEvents) this.deletedEvents[row.bookingId to row.calendarId] = row
+        if (marker != null) tombstones[marker.bookingId] = marker
+    }
+
+    override suspend fun applyLegacyLinkMigration(plan: LegacyLinkMigrationPlan) {
+        for (link in plan.bookingLinks) {
+            bookingEvents.putIfAbsent(link.bookingId to link.slotKey, link)
+        }
+        for (row in plan.deletedEvents) deletedEvents[row.bookingId to row.calendarId] = row
+        for (id in plan.bookingIdsToClear) {
+            bookings[id]?.let { bookings[id] = it.copy(calendarEventId = null, calendarEventUid = null) }
+        }
+        for (id in plan.markerIdsToClear) {
+            tombstones[id]?.let { tombstones[id] = it.copy(calendarEventId = null, calendarEventUid = null, calendarId = null) }
+        }
+        pruneTombstoneMarkersWithoutEvents()
     }
 }
 
 class FakeCalendarGateway : CalendarGateway {
+    /** Used when no per-calendar validation is registered. */
     var validation: CalendarValidation = CalendarValidation(true)
+    val validationByCalendarId = HashMap<Long, CalendarValidation>()
     var queryUnreadable: Boolean = false
+    val unreadableCalendars = HashSet<Long>()
     var deleteSucceeds: Boolean = true
+    val failDeleteCalendars = HashSet<Long>()
+    val failDeleteEventIds = HashSet<Long>()
 
     val readable = mutableListOf<CalendarInfo>()
-    val events = LinkedHashMap<Long, CalendarEvent>()
+    val eventsByCalendar = LinkedHashMap<Long, LinkedHashMap<Long, CalendarEvent>>()
     val deletedEventIds = mutableListOf<Long>()
+    val upsertCalls = mutableListOf<UpsertCall>()
     val upsertedBookings = mutableListOf<BookingEntity>()
+    val queryCounts = HashMap<Long, Int>()
     var queryCalls: Int = 0
     var validateCalls: Int = 0
     var nextEventId: Long = 500L
     var nextCalendarId: Long = 50L
 
-    /** Optional hook called at the start of upsertEvent, used to simulate a concurrent edit during push. */
-    var onUpsert: ((CalendarEventRef?, BookingEntity) -> Unit)? = null
+    data class UpsertCall(val calendarId: Long, val bookingId: Long, val guestName: String, val existingEventId: Long?)
+
+    /** Optional hook called at the start of upsertEvent (used to simulate a concurrent edit during push). */
+    var onUpsert: ((calendarId: Long, existing: CalendarEventRef?, booking: BookingEntity) -> Unit)? = null
+
+    fun eventsOf(calendarId: Long): Map<Long, CalendarEvent> = eventsByCalendar[calendarId].orEmpty()
 
     fun seedEvent(
+        calendarId: Long,
         eventId: Long,
         startEpochDay: Long,
         endEpochDay: Long,
@@ -187,8 +252,9 @@ class FakeCalendarGateway : CalendarGateway {
         status: BookingStatus = BookingStatus.CONFIRMED,
         uid: String? = "uid-$eventId"
     ): CalendarEvent {
+        val map = eventsByCalendar.getOrPut(calendarId) { LinkedHashMap() }
         val event = CalendarEvent(eventId, uid, title, description, startEpochDay, endEpochDay, status)
-        events[eventId] = event
+        map[eventId] = event
         if (eventId >= nextEventId) nextEventId = eventId + 1
         return event
     }
@@ -197,51 +263,62 @@ class FakeCalendarGateway : CalendarGateway {
 
     override suspend fun getReadableCalendars(): List<CalendarInfo> = readable.toList()
 
-    override suspend fun createCalendar(accountName: String, accountType: String): CreatedCalendar? {
+    override suspend fun createCalendar(accountName: String, accountType: String, displayName: String): CreatedCalendar {
         val id = nextCalendarId++
-        return CreatedCalendar(id, accountName, accountType, "Homestay Diary", accountName)
+        return CreatedCalendar(id, accountName, accountType, displayName, accountName)
     }
 
     override suspend fun validateCalendar(connection: CalendarConnection): CalendarValidation {
         validateCalls++
-        return validation
+        return validationByCalendarId[connection.calendarId] ?: validation
     }
 
     override suspend fun findEventByBookingId(calendarId: Long, bookingId: Long): CalendarEventRef? {
-        // Prefer the event already linked by footer id. Real provider returns the first matching row.
-        val event = events.values.firstOrNull { BookingSync.parseDescription(it.description).bookingId == bookingId }
-            ?: return null
+        val event = eventsByCalendar[calendarId]?.values?.firstOrNull {
+            BookingSync.parseDescription(it.description).bookingId == bookingId
+        } ?: return null
         return CalendarEventRef(event.eventId, event.uid)
     }
 
     override suspend fun queryEvents(calendarId: Long): List<CalendarEvent>? {
         queryCalls++
-        if (queryUnreadable) return null
-        return events.values.sortedWith(compareBy({ it.startEpochDay }, { it.eventId }))
+        queryCounts[calendarId] = (queryCounts[calendarId] ?: 0) + 1
+        if (queryUnreadable || calendarId in unreadableCalendars) return null
+        return eventsOf(calendarId).values.sortedWith(compareBy({ it.startEpochDay }, { it.eventId }))
     }
 
-    override suspend fun upsertEvent(calendarId: Long, booking: BookingEntity, unitName: String?): CalendarEventRef? {
-        val existingId = booking.calendarEventId?.takeIf { events.containsKey(it) }
-        onUpsert?.invoke(existingId?.let { CalendarEventRef(it, events[it]?.uid) }, booking)
-        val id = existingId ?: nextEventId++
+    override suspend fun upsertEvent(
+        calendarId: Long,
+        booking: BookingEntity,
+        unitName: String?,
+        existingEventId: Long?
+    ): CalendarEventRef? {
+        val map = eventsByCalendar.getOrPut(calendarId) { LinkedHashMap() }
+        val existing = existingEventId?.takeIf { map.containsKey(it) }
+        onUpsert?.invoke(calendarId, existing?.let { CalendarEventRef(it, map[it]?.uid) }, booking)
+        val id = existing ?: nextEventId++
         val snapshot = BookingSync.snapshotOf(booking)
-        events[id] = CalendarEvent(
+        map[id] = CalendarEvent(
             eventId = id,
-            uid = events[id]?.uid ?: "uid-$id",
+            uid = map[id]?.uid ?: "uid-$id",
             title = BookingSync.titleFor(snapshot.guestName, snapshot.status, unitName),
             description = BookingSync.encodeDescription(booking),
             startEpochDay = snapshot.checkInEpochDay,
             endEpochDay = snapshot.checkOutEpochDay,
             status = snapshot.status
         )
+        upsertCalls.add(UpsertCall(calendarId, booking.id, booking.guestName, existingEventId))
         upsertedBookings.add(booking)
-        return CalendarEventRef(id, events[id]?.uid)
+        return CalendarEventRef(id, map[id]?.uid)
     }
 
     override suspend fun deleteEvent(eventId: Long): Boolean {
         deletedEventIds.add(eventId)
-        if (!deleteSucceeds) return false
-        events.remove(eventId)
+        val owner = eventsByCalendar.entries.firstOrNull { it.value.containsKey(eventId) }
+        if (!deleteSucceeds || eventId in failDeleteEventIds || (owner != null && owner.key in failDeleteCalendars)) {
+            return false
+        }
+        owner?.value?.remove(eventId)
         return true
     }
 }
@@ -339,8 +416,19 @@ class InMemoryRestoreStore : BackupRestoreStore {
     val units = LinkedHashMap<Long, UnitEntity>()
     val feeds = LinkedHashMap<Long, IcalFeedEntity>()
     val tombstones = LinkedHashMap<Long, DeletedBookingEntity>()
+    val bookingEvents = LinkedHashMap<Pair<Long, String>, BookingEventEntity>()
+    val deletedEvents = LinkedHashMap<Pair<Long, Long>, DeletedBookingEventEntity>()
 
     override suspend fun getBookings(): List<BookingEntity> = bookings.values.toList()
+
+    override suspend fun getBookingEvents(): List<BookingEventEntity> = bookingEvents.values.toList()
+
+    override suspend fun getDeletedBookingEventsForBooking(bookingId: Long): List<DeletedBookingEventEntity> =
+        deletedEvents.values.filter { it.bookingId == bookingId }
+
+    override suspend fun deleteDeletedBookingEvent(bookingId: Long, calendarId: Long) {
+        deletedEvents.remove(bookingId to calendarId)
+    }
 
     override suspend fun deleteTombstone(bookingId: Long) {
         tombstones.remove(bookingId)
@@ -348,13 +436,15 @@ class InMemoryRestoreStore : BackupRestoreStore {
 
     override suspend fun replaceAll(
         data: BackupData,
-        removedTombstones: List<DeletedBookingEntity>,
         restoredIds: Set<Long>,
+        removedEvents: List<DeletedBookingEventEntity>,
+        removedMarkers: List<DeletedBookingEntity>,
         now: Long
     ) {
         bookings.clear()
         units.clear()
         feeds.clear()
+        bookingEvents.clear()
         data.units.forEach { units[it.id] = it }
         data.bookings.forEach { booking ->
             bookings[booking.id] = booking.copy(
@@ -367,7 +457,9 @@ class InMemoryRestoreStore : BackupRestoreStore {
             )
         }
         data.feeds.forEach { feeds[it.id] = it.copy(lastFetchedAt = null, lastError = null, emptyStreak = 0) }
+        deletedEvents.keys.removeAll { it.first in restoredIds }
         tombstones.keys.removeAll(restoredIds)
-        removedTombstones.forEach { tombstones[it.bookingId] = it }
+        removedEvents.forEach { deletedEvents[it.bookingId to it.calendarId] = it }
+        removedMarkers.forEach { tombstones[it.bookingId] = it }
     }
 }

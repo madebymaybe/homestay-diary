@@ -93,17 +93,25 @@ import io.github.madebymaybe.homestaydiary.data.ExternalBlockEntity
 import io.github.madebymaybe.homestaydiary.data.HomestayRepository
 import io.github.madebymaybe.homestaydiary.data.IcalFeedEntity
 import io.github.madebymaybe.homestaydiary.data.UnitEntity
+import io.github.madebymaybe.homestaydiary.data.AppSettings
 import io.github.madebymaybe.homestaydiary.domain.BookingStatus
 import io.github.madebymaybe.homestaydiary.domain.RoomPalette
 import io.github.madebymaybe.homestaydiary.sync.CalendarInfo
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlotKind
+import io.github.madebymaybe.homestaydiary.sync.CalendarSlotLogic
 import io.github.madebymaybe.homestaydiary.sync.HttpIcalFetcher
 import io.github.madebymaybe.homestaydiary.ui.components.AppCard
 import io.github.madebymaybe.homestaydiary.ui.components.CardActionButton
 import io.github.madebymaybe.homestaydiary.ui.components.EmptyStateCard
+import io.github.madebymaybe.homestaydiary.ui.components.Pill
 import io.github.madebymaybe.homestaydiary.ui.components.PrimaryButton
+import io.github.madebymaybe.homestaydiary.ui.components.RoomPill
 import io.github.madebymaybe.homestaydiary.ui.components.ScreenHeader
 import io.github.madebymaybe.homestaydiary.ui.components.SecondaryButton
 import io.github.madebymaybe.homestaydiary.ui.components.SectionTitle
+import io.github.madebymaybe.homestaydiary.ui.theme.HeaderOnTeal
+import io.github.madebymaybe.homestaydiary.ui.theme.HeaderTeal
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
@@ -178,8 +186,21 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var showPermissionDialog by remember { mutableStateOf(false) }
     var showPermissionDeniedDialog by remember { mutableStateOf(false) }
     var showConnectDialog by remember { mutableStateOf(false) }
-    var localFallbackAccount by remember { mutableStateOf<String?>(null) }
-    var pendingConnectCalendar by remember { mutableStateOf<CalendarInfo?>(null) }
+    var connectSlotTarget by remember { mutableStateOf<CalendarSlot?>(null) }
+    var localFallbackSlot by remember { mutableStateOf<CalendarSlot?>(null) }
+    var pendingSlotCalendar by remember { mutableStateOf<Pair<CalendarSlot, CalendarInfo>?>(null) }
+
+    val slotDisplayName: (CalendarSlot) -> String = { slot ->
+        if (slot.kind == CalendarSlotKind.ROOM) {
+            units.firstOrNull { it.id == slot.unitId }?.name ?: "Room ${slot.unitId ?: ""}".trim()
+        } else {
+            "Shared"
+        }
+    }
+    val suggestedNameFor: (CalendarSlot) -> String = { slot ->
+        val unitName = if (slot.kind == CalendarSlotKind.ROOM) units.firstOrNull { it.id == slot.unitId }?.name else null
+        CalendarSlotLogic.suggestedCalendarName(slot, unitName)
+    }
 
     val openAppSettings: () -> Unit = {
         try {
@@ -236,13 +257,14 @@ fun SettingsScreen(viewModel: MainViewModel) {
         calendarsLoaded = false
         allCalendars = if (hasCalendarPermission) viewModel.loadReadableCalendars() else emptyList()
         calendarsLoaded = true
-        if (pendingOpenConnect && hasCalendarPermission) {
+        if (pendingOpenConnect && hasCalendarPermission && connectSlotTarget != null) {
             pendingOpenConnect = false
             showConnectDialog = true
         }
     }
 
-    val requestConnect: () -> Unit = {
+    val requestSlotConnect: (CalendarSlot) -> Unit = { slot ->
+        connectSlotTarget = slot
         if (hasCalendarPermission) {
             pendingOpenConnect = true
             calendarReloadKey++
@@ -251,28 +273,44 @@ fun SettingsScreen(viewModel: MainViewModel) {
         }
     }
 
-    val connectCalendar: (CalendarInfo) -> Unit = { calendar ->
+    val connectSelectedCalendar: (CalendarSlot, CalendarInfo) -> Unit = { slot, calendar ->
         showConnectDialog = false
-        pendingConnectCalendar = null
+        pendingSlotCalendar = null
         scope.launch {
-            val report = viewModel.connectCalendar(calendar)
-            snackbarHostState.showSnackbar(report.message)
+            val connectedSlot = slot.copy(
+                calendarId = calendar.id,
+                accountName = calendar.accountName,
+                accountType = calendar.accountType,
+                displayName = calendar.displayName,
+                ownerAccount = calendar.ownerAccount
+            )
+            val outcome = viewModel.connectSlot(connectedSlot)
+            snackbarHostState.showSnackbar(outcome.message)
         }
     }
 
-    val createAndConnect: (String, String) -> Unit = { accountName, accountType ->
+    val createAndConnect: (CalendarSlot, String, String) -> Unit = { slot, accountName, accountType ->
         scope.launch {
-            val created = viewModel.createCalendar(accountName, accountType)
+            val created = viewModel.createCalendar(accountName, accountType, suggestedNameFor(slot))
             if (created != null) {
                 showConnectDialog = false
-                localFallbackAccount = null
-                val report = viewModel.connectCreatedCalendar(created)
-                snackbarHostState.showSnackbar("Calendar connected. ${report.message}")
+                localFallbackSlot = null
+                val connectedSlot = slot.copy(
+                    calendarId = created.id,
+                    accountName = created.accountName,
+                    accountType = created.accountType,
+                    displayName = created.displayName,
+                    ownerAccount = created.ownerAccount
+                )
+                val outcome = viewModel.connectSlot(connectedSlot)
+                snackbarHostState.showSnackbar(
+                    if (outcome.connected) "Calendar connected. ${outcome.message}" else outcome.message
+                )
             } else if (accountType.equals(CalendarContract.ACCOUNT_TYPE_LOCAL, ignoreCase = true)) {
                 snackbarHostState.showSnackbar("Could not create a phone-only calendar on this device.")
             } else {
                 showConnectDialog = false
-                localFallbackAccount = accountName
+                localFallbackSlot = slot
             }
         }
     }
@@ -317,16 +355,16 @@ fun SettingsScreen(viewModel: MainViewModel) {
             item(key = "calendar") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSectionHeader(
-                        title = "Your bookings \u2194 one calendar",
-                        subtitle = "Two-way. Your bookings are copied into one calendar on this phone; edits you make in that calendar come back. " +
-                            "Your phone's calendar account carries it to Google Calendar or CalDAV."
+                        title = "Your bookings \u2194 your calendars",
+                        subtitle = "Each room can have its own calendar: your bookings for that room are copied there, and edits you make in that calendar come back. " +
+                            "Paste that room's calendar address into the same room's go-mmt listing for two-way sync. A shared calendar with every booking is optional."
                     )
                     CalendarSyncCard(
                         viewModel = viewModel,
                         settings = settings,
-                        bookings = bookings,
+                        units = units,
                         snackbarHostState = snackbarHostState,
-                        onRequestConnect = requestConnect,
+                        onRequestSlotConnect = requestSlotConnect,
                         hasPermission = hasCalendarPermission,
                         permissionPermanentlyDenied = calendarPermissionPermanentlyDenied,
                         onOpenAppSettings = openAppSettings
@@ -465,15 +503,20 @@ fun SettingsScreen(viewModel: MainViewModel) {
         )
     }
 
-    // ---------------- Connect calendar dialog ----------------
-    if (showConnectDialog) {
-        val writable = allCalendars
-            .filter { it.accessLevel >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR }
-            .sortedWith(compareBy({ it.accountName.lowercase() }, { it.displayName.lowercase() }))
+    // ---------------- Connect calendar dialog (per slot) ----------------
+    val slotTarget = connectSlotTarget
+    if (showConnectDialog && slotTarget != null) {
+        val writable = CalendarSlotLogic.availableCalendarsForSlot(
+            writable = allCalendars.filter { it.accessLevel >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR },
+            slots = settings.calendarSlots,
+            targetSlotKey = slotTarget.slotKey
+        ).sortedWith(compareBy({ it.accountName.lowercase() }, { it.displayName.lowercase() }))
         val groups = writable.groupBy { it.accountName to it.accountType }
+        val targetName = slotDisplayName(slotTarget)
+        val suggestedName = suggestedNameFor(slotTarget)
         AlertDialog(
             onDismissRequest = { showConnectDialog = false },
-            title = { Text("Connect a calendar") },
+            title = { Text("Connect calendar for $targetName") },
             text = {
                 Column(
                     modifier = Modifier
@@ -482,17 +525,18 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        "Pick a calendar that is only for Homestay Diary. Every event already in the calendar you pick is imported as a booking the first time you sync. You can disconnect at any time.",
+                        "Pick a calendar used only for Homestay Diary. Every event already in the calendar you pick is imported as a booking for this slot the first time you sync. You can disconnect at any time.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "Never pick the same calendar that holds a booking website's subscription \u2014 its events would be imported as your bookings.",
+                        "Never pick the calendar that holds a booking website's subscription \u2014 its events would be imported as your bookings.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.error
                     )
                     Text(
-                        "Booking website links do not belong here. For example, go-mmt gives one link per room: add each link separately under Booking website links and choose its room. " +
-                            "A single link that covers the whole property should be mapped to Whole Villa.",
+                        "Go-mmt gives one link per room: add each link separately under Booking website links (iCal) and choose its room. " +
+                            "A single link that covers the whole property should be mapped to Whole Villa. " +
+                        "Calendars already connected to another room or to the shared slot are not shown here.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -500,12 +544,12 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         Text("Looking for calendars\u2026", style = MaterialTheme.typography.bodyLarge)
                     } else if (groups.isEmpty()) {
                         Text(
-                            "No calendar with write access was found on this phone. You can create a phone-only calendar. It works on this phone but is not synced to Google.",
+                            "No calendar with write access was found on this phone. You can create a phone-only calendar named \"$suggestedName\". It works on this phone but is not synced to Google.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         PrimaryButton(
                             text = "Create a phone-only calendar",
-                            onClick = { createAndConnect("Homestay Diary", CalendarContract.ACCOUNT_TYPE_LOCAL) },
+                            onClick = { createAndConnect(slotTarget, "Homestay Diary", CalendarContract.ACCOUNT_TYPE_LOCAL) },
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
@@ -519,13 +563,13 @@ fun SettingsScreen(viewModel: MainViewModel) {
                             )
                             if (isLocal) {
                                 SecondaryButton(
-                                    text = "Create \"Homestay Diary\" calendar",
-                                    onClick = { createAndConnect(account.first, accountType) },
+                                    text = "Create \"$suggestedName\" calendar",
+                                    onClick = { createAndConnect(slotTarget, account.first, accountType) },
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             } else if (accountType.contains("google", ignoreCase = true)) {
                                 Text(
-                                    text = "To keep bookings on Google Calendar, first create a separate calendar named \"Homestay Diary\" in the Google Calendar app or on the web, then pick it here.",
+                                    text = "To keep bookings on Google Calendar, first create a separate calendar named \"$suggestedName\" in the Google Calendar app or on the web, then pick it here.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -541,9 +585,9 @@ fun SettingsScreen(viewModel: MainViewModel) {
                                     onClick = {
                                         if (calendar.eventCount > 0) {
                                             showConnectDialog = false
-                                            pendingConnectCalendar = calendar
+                                            pendingSlotCalendar = slotTarget to calendar
                                         } else {
-                                            connectCalendar(calendar)
+                                            connectSelectedCalendar(slotTarget, calendar)
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth()
@@ -562,27 +606,29 @@ fun SettingsScreen(viewModel: MainViewModel) {
     }
 
     // ---------------- Explicit confirmation before picking a calendar that already has events ----------------
-    val nonEmptyCalendar = pendingConnectCalendar
-    if (nonEmptyCalendar != null) {
+    val nonEmptyChoice = pendingSlotCalendar
+    if (nonEmptyChoice != null) {
+        val (choiceSlot, nonEmptyCalendar) = nonEmptyChoice
         AlertDialog(
-            onDismissRequest = { pendingConnectCalendar = null },
+            onDismissRequest = { pendingSlotCalendar = null },
             title = { Text("Use a calendar that is not empty?") },
             text = {
                 Text(
                     "\"${nonEmptyCalendar.displayName}\" already has ${nonEmptyCalendar.eventCount} " +
                         "${if (nonEmptyCalendar.eventCount == 1) "event" else "events"}.\n\n" +
-                        "Every event already in this calendar will be imported as a booking. Use a calendar that is only for your homestay.\n\n" +
+                        "Every event already in this calendar will be imported as a booking for ${slotDisplayName(choiceSlot)}. " +
+                        "Never pick a calendar that holds a booking website's subscription. Use a calendar that is only for your homestay.\n\n" +
                         "Continue with this calendar?"
                 )
             },
             confirmButton = {
-                TextButton(onClick = { connectCalendar(nonEmptyCalendar) }) {
+                TextButton(onClick = { connectSelectedCalendar(choiceSlot, nonEmptyCalendar) }) {
                     Text("Use this calendar", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
                 TextButton(onClick = {
-                    pendingConnectCalendar = null
+                    pendingSlotCalendar = null
                     showConnectDialog = true
                 }) {
                     Text("Go back", style = MaterialTheme.typography.labelLarge)
@@ -591,26 +637,26 @@ fun SettingsScreen(viewModel: MainViewModel) {
         )
     }
 
-    // ---------------- Local calendar fallback ----------------
-    val fallbackAccount = localFallbackAccount
-    if (fallbackAccount != null) {
+    // ---------------- Local calendar fallback (only offered if creating in an account fails) ----------------
+    val fallbackSlot = localFallbackSlot
+    if (fallbackSlot != null) {
         AlertDialog(
-            onDismissRequest = { localFallbackAccount = null },
+            onDismissRequest = { localFallbackSlot = null },
             title = { Text("Could not create calendar in that account") },
             text = {
                 Text(
-                    "The phone did not allow creating a calendar under \"$fallbackAccount\". " +
+                    "The phone did not allow creating a calendar for ${slotDisplayName(fallbackSlot)} in that account. " +
                         "You can create a phone-only (local) calendar instead. It works on this phone but is not synced to Google."
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    localFallbackAccount = null
-                    createAndConnect("Homestay Diary", CalendarContract.ACCOUNT_TYPE_LOCAL)
+                    localFallbackSlot = null
+                    createAndConnect(fallbackSlot, "Homestay Diary", CalendarContract.ACCOUNT_TYPE_LOCAL)
                 }) { Text("Create local calendar", style = MaterialTheme.typography.labelLarge) }
             },
             dismissButton = {
-                TextButton(onClick = { localFallbackAccount = null }) {
+                TextButton(onClick = { localFallbackSlot = null }) {
                     Text("Cancel", style = MaterialTheme.typography.labelLarge)
                 }
             }
@@ -878,33 +924,35 @@ private fun EditRoomDialog(
 @Composable
 private fun CalendarSyncCard(
     viewModel: MainViewModel,
-    settings: io.github.madebymaybe.homestaydiary.data.AppSettings,
-    bookings: List<BookingEntity>,
+    settings: AppSettings,
+    units: List<UnitEntity>,
     snackbarHostState: SnackbarHostState,
-    onRequestConnect: () -> Unit,
+    onRequestSlotConnect: (CalendarSlot) -> Unit,
     hasPermission: Boolean,
     permissionPermanentlyDenied: Boolean,
     onOpenAppSettings: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var showDisconnectConfirm by remember { mutableStateOf(false) }
+    var disconnectTarget by remember { mutableStateOf<CalendarSlot?>(null) }
     var showAcceptDeletionsConfirm by remember { mutableStateOf(false) }
-    var connectionProblem by remember { mutableStateOf<String?>(null) }
+    var showGoMmtHelp by remember { mutableStateOf(false) }
+    var connectionProblems by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var connectionCheckKey by remember { mutableStateOf(0) }
     val outOfSync by viewModel.calendarOutOfSync.collectAsStateWithLifecycle()
-    val pendingCount = bookings.count { it.dirty || (it.calendarEventId == null && it.status != BookingStatus.CANCELLED) }
 
-    // Re-validate the stored calendar identity whenever the connection settings or permission change.
-    LaunchedEffect(
-        settings.calendarId,
-        settings.calendarAccountName,
-        settings.calendarAccountType,
-        settings.calendarDisplayName,
-        settings.calendarOwnerAccount,
-        hasPermission,
-        connectionCheckKey
-    ) {
-        connectionProblem = if (settings.isCalendarConnected) viewModel.checkCalendarConnection() else null
+    val activeUnits = remember(units) {
+        units.filter { it.isActive }.sortedWith(compareBy({ it.sortOrder }, { it.id })).ifEmpty { units }
+    }
+    val unitsById = remember(units) { units.associateBy { it.id } }
+    val anyConnected = settings.calendarSlots.any { it.isConnected }
+
+    // Re-validate every connected slot whenever the slots, permission or sync state change.
+    LaunchedEffect(settings.calendarSlots, hasPermission, connectionCheckKey) {
+        connectionProblems = if (hasPermission && settings.calendarSlots.any { it.isConnected }) {
+            viewModel.checkSlotConnections()
+        } else {
+            emptyMap()
+        }
     }
 
     AppCard {
@@ -912,143 +960,104 @@ private fun CalendarSyncCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (settings.isCalendarConnected) {
-                if (!hasPermission) {
-                    Text(
-                        text = "Calendar access is off \u2014 turn on in settings to keep syncing.",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    SecondaryButton(
-                        text = "Open app settings",
-                        onClick = onOpenAppSettings,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                val problem = connectionProblem
-                if (problem != null && hasPermission) {
-                    Text(
-                        text = "Calendar needs reconnect: $problem",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    PrimaryButton(
-                        text = "Reconnect calendar",
-                        onClick = onRequestConnect,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text(
-                        text = "Bookings are safe in the app. Reconnect to start syncing again; nothing is deleted from the old calendar.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                val warning = outOfSync
-                if (warning != null && hasPermission && problem == null) {
-                    Surface(
-                        color = Color(0xFFFFF3CD),
-                        contentColor = Color(0xFF4A3500),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.5.dp, Color(0xFFD99A00)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = warning.message,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            Text(
-                                text = "${warning.missingCount} ${if (warning.missingCount == 1) "booking is" else "bookings are"} missing from the calendar.",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
-                            )
-                            PrimaryButton(
-                                text = "Accept these deletions (cancel ${warning.missingCount})",
-                                onClick = { showAcceptDeletionsConfirm = true },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
-                }
+            if (anyConnected) {
                 Text(
-                    text = "Connected: ${settings.calendarDisplayName.ifBlank { "Calendar" }}",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Account: ${settings.calendarAccountName.ifBlank { "Unknown" }} (${settings.calendarAccountType})",
+                    text = if (settings.lastSyncAt > 0) "Last synced: ${UiFormat.dateTime(settings.lastSyncAt)}" else "Last synced: not yet",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            if (!hasPermission && (anyConnected || permissionPermanentlyDenied)) {
                 Text(
-                    text = if (settings.lastSyncAt > 0) "Last synced: ${UiFormat.dateTime(settings.lastSyncAt)}" else "Not synced yet.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (pendingCount > 0) {
-                    Text(
-                        text = "$pendingCount ${if (pendingCount == 1) "booking is" else "bookings are"} waiting to be copied to the calendar.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-                PrimaryButton(
-                    text = if (pendingCount > 0) "Sync pending bookings" else "Sync now",
-                    onClick = {
-                        scope.launch {
-                            val outcome = viewModel.syncEverything()
-                            snackbarHostState.showSnackbar(outcome.message)
-                            connectionCheckKey++
-                        }
-                    },
-                    enabled = hasPermission && problem == null,
-                    modifier = Modifier.fillMaxWidth()
+                    text = if (anyConnected) "Calendar access is off \u2014 turn on in settings to keep syncing." else "Calendar access is off \u2014 turn on in settings to use calendar sync.",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.error
                 )
                 SecondaryButton(
-                    text = "Disconnect calendar",
-                    onClick = { showDisconnectConfirm = true },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            } else {
-                if (!hasPermission && permissionPermanentlyDenied) {
-                    Text(
-                        text = "Calendar access is off \u2014 turn on in settings to use calendar sync.",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    SecondaryButton(
-                        text = "Open app settings",
-                        onClick = onOpenAppSettings,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Text(
-                    text = "Not connected",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Connect a calendar to copy bookings into your Google or phone calendar and to bring back changes you make there. Without a calendar, the app still works fully on this phone.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (pendingCount > 0) {
-                    Text(
-                        text = "$pendingCount ${if (pendingCount == 1) "booking is" else "bookings are"} waiting for a calendar. They will be copied after you connect one.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-                PrimaryButton(
-                    text = "Connect calendar",
-                    onClick = onRequestConnect,
+                    text = "Open app settings",
+                    onClick = onOpenAppSettings,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+            PrimaryButton(
+                text = "Sync now",
+                onClick = {
+                    scope.launch {
+                        val outcome = viewModel.syncEverything()
+                        snackbarHostState.showSnackbar(outcome.message)
+                        connectionCheckKey++
+                    }
+                },
+                // Enabled even with zero connected calendars: Sync now also fetches booking website
+                // links and mirrors device calendars.
+                enabled = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            val warning = outOfSync
+            if (warning != null && hasPermission) {
+                Surface(
+                    color = Color(0xFFFFF3CD),
+                    contentColor = Color(0xFF4A3500),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.5.dp, Color(0xFFD99A00)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = warning.message,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "${warning.missingCount} ${if (warning.missingCount == 1) "booking is" else "bookings are"} missing from the calendar.",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        PrimaryButton(
+                            text = "Accept these deletions (cancel ${warning.missingCount})",
+                            onClick = { showAcceptDeletionsConfirm = true },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            // One row per active room, then the optional shared calendar for every booking.
+            activeUnits.forEach { unit ->
+                val template = CalendarSlot.room(unit.id)
+                val slot = settings.slot(template.slotKey) ?: template
+                SlotRow(
+                    slot = slot,
+                    unit = unit,
+                    problem = connectionProblems[slot.slotKey]?.takeIf { hasPermission && slot.isConnected },
+                    onConnect = { onRequestSlotConnect(slot) },
+                    onDisconnect = { disconnectTarget = slot }
+                )
+            }
+            val sharedTemplate = CalendarSlot.shared()
+            val sharedSlot = settings.slot(CalendarSlot.SHARED_SLOT_KEY) ?: sharedTemplate
+            SlotRow(
+                slot = sharedSlot,
+                unit = null,
+                problem = connectionProblems[sharedSlot.slotKey]?.takeIf { hasPermission && sharedSlot.isConnected },
+                onConnect = { onRequestSlotConnect(sharedSlot) },
+                onDisconnect = { disconnectTarget = sharedSlot }
+            )
+
+            SecondaryButton(
+                text = "How to connect go-mmt (two-way sync)",
+                onClick = { showGoMmtHelp = true },
+                modifier = Modifier.fillMaxWidth()
+            )
             Text(
-                text = "How it works: Homestay Diary uses the phone's own calendar storage (CalendarContract). The phone or Google account syncs that calendar to Google Calendar or CalDAV. The app never talks to Google directly.",
+                text = "Sync now copies pending bookings into every connected calendar. Changes you make in a room's calendar come back and are copied to the other calendars for that booking. A room booking only goes to that room's calendar and the shared calendar; a whole-villa booking goes to every connected calendar.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "How it works: Homestay Diary uses the phone's own calendar storage (CalendarContract). The phone or Google account syncs each calendar to Google Calendar or CalDAV. The app never talks to Google directly.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1064,7 +1073,7 @@ private fun CalendarSyncCard(
             title = { Text("Cancel these $count $bookingWord?") },
             text = {
                 Text(
-                    "The connected calendar no longer has the events for $count $bookingWord. " +
+                    "One or more connected calendars no longer have the events for $count $bookingWord. " +
                         "Accepting these deletions marks ${if (count == 1) "it" else "them"} as Cancelled in the app and removes " +
                         "${if (count == 1) "it" else "them"} from the active calendar view.\n\n" +
                         "Only do this if you really deleted these events in Google Calendar or another calendar app. This cannot be undone."
@@ -1094,33 +1103,169 @@ private fun CalendarSyncCard(
         )
     }
 
-    if (showDisconnectConfirm) {
+    val dTarget = disconnectTarget
+    if (dTarget != null) {
+        val label = if (dTarget.kind == CalendarSlotKind.ROOM) {
+            "${unitsById[dTarget.unitId]?.name ?: "Room"} calendar"
+        } else {
+            "Shared calendar"
+        }
         AlertDialog(
-            onDismissRequest = { showDisconnectConfirm = false },
-            title = { Text("Disconnect calendar?") },
+            onDismissRequest = { disconnectTarget = null },
+            title = { Text("Disconnect $label?") },
             text = {
-                Text("Bookings stay in the app, but they will no longer sync with this calendar. Events already in the calendar are not deleted. All active bookings are queued to copy to the next calendar you connect.")
+                Text(
+                    "Bookings stay in the app, but they will no longer sync with this calendar. Events already in the calendar are left there. " +
+                        "Reconnecting the same calendar adopts them instead of duplicating. " +
+                        "If you disconnect a room calendar, bookings you delete while it is disconnected are cleaned up if you reconnect that calendar within 30 days."
+                )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    showDisconnectConfirm = false
+                    disconnectTarget = null
                     scope.launch {
-                        viewModel.disconnectCalendar()
+                        viewModel.removeSlot(dTarget.slotKey)
                         connectionCheckKey++
-                        snackbarHostState.showSnackbar("Calendar disconnected. Bookings are waiting to sync to the next calendar you connect.")
+                        snackbarHostState.showSnackbar("$label disconnected.")
                     }
                 }) {
                     Text("Disconnect", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDisconnectConfirm = false }) {
+                TextButton(onClick = { disconnectTarget = null }) {
                     Text("Keep connected", style = MaterialTheme.typography.labelLarge)
                 }
             }
         )
     }
+
+    if (showGoMmtHelp) {
+        GoMmtTwoWayHelpDialog(onDismiss = { showGoMmtHelp = false })
+    }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SlotRow(
+    slot: CalendarSlot,
+    unit: UnitEntity?,
+    problem: String?,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (unit != null) {
+                RoomPill(unit)
+            } else {
+                Pill(text = "Shared", background = HeaderTeal, contentColor = HeaderOnTeal)
+                Text(
+                    text = "Shared calendar (all bookings, optional)",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            if (slot.isConnected) {
+                Text(
+                    text = "Connected: ${slot.displayName.ifBlank { "Calendar" }}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = accountLabel(slot.accountName, slot.accountType),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (problem != null) {
+                    val reconnectText = if (unit != null) {
+                        "Calendar for ${unit.name} needs reconnecting"
+                    } else {
+                        "Shared calendar needs reconnecting"
+                    }
+                    Text(
+                        text = "$reconnectText: $problem",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CardActionButton(text = "Change calendar", onClick = onConnect)
+                    CardActionButton(text = "Disconnect", onClick = onDisconnect)
+                }
+            } else {
+                Text(
+                    text = "Not connected",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                PrimaryButton(
+                    text = "Connect calendar",
+                    onClick = onConnect,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoMmtTwoWayHelpDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("How to connect go-mmt (two-way sync)") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "1. In Google Calendar on the web, create one calendar per room, for example \"HD \u2014 Room 1\".",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "2. In Google Calendar, open Settings and sharing, pick the room's calendar, and copy its Secret address in iCal format. Do not make events public: they include guest phone numbers and amounts. If a site insists on a public calendar, use only \"See only free/busy (hide details)\".",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "3. In this app: Settings \u2192 Your bookings \u2194 your calendars \u2192 Connect calendar for Room 1 \u2192 pick that room's calendar. Repeat for each room. A shared calendar for all bookings is optional.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "4. In go-mmt, open that room's Import calendar step and paste the room's Secret iCal address.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "5. Better: also paste each room's go-mmt export link under Booking website links (iCal) and map it to that room, so the app fetches go-mmt directly (Google is not involved). Do not also subscribe go-mmt into the same Google calendar.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "6. Allow a few hours for go-mmt to re-fetch the calendar. For same-day direct bookings, still message go-mmt manually. Holds block go-mmt too: a direct booking for one room blocks that room's dates, and a whole-villa booking blocks every room.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    )
+}
+
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -1447,7 +1592,9 @@ private fun DeviceCalendarsCard(
     snackbarHostState: SnackbarHostState
 ) {
     val scope = rememberCoroutineScope()
-    val otherCalendars = allCalendars.filter { it.id != settings.calendarId }
+    // Every connected slot calendar is excluded from read-only mirroring.
+    val connectedCalendarIds = settings.calendarSlots.filter { it.isConnected }.map { it.calendarId }.toSet()
+    val otherCalendars = allCalendars.filter { it.id !in connectedCalendarIds }
 
     AppCard {
         Column(

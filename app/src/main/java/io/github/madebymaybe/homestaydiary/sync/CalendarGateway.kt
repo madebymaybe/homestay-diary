@@ -58,13 +58,17 @@ interface CalendarGateway {
     suspend fun getWritableCalendars(): List<CalendarInfo>
     /** All calendars the user can read, used for read-only device calendar mirroring. */
     suspend fun getReadableCalendars(): List<CalendarInfo>
-    suspend fun createCalendar(accountName: String, accountType: String): CreatedCalendar?
+    suspend fun createCalendar(accountName: String, accountType: String, displayName: String = "Homestay Diary"): CreatedCalendar?
     /** Checks that the calendar row at the stored id still has the stored account, type, name and write access. */
     suspend fun validateCalendar(connection: CalendarConnection): CalendarValidation
     /** Finds an event in this calendar whose machine footer already carries this booking id. */
     suspend fun findEventByBookingId(calendarId: Long, bookingId: Long): CalendarEventRef?
     suspend fun queryEvents(calendarId: Long): List<CalendarEvent>?
-    suspend fun upsertEvent(calendarId: Long, booking: BookingEntity, unitName: String?): CalendarEventRef?
+    /**
+     * Creates or updates this booking's event in one calendar. [existingEventId] is the event to
+     * update (from the slot's booking_events link); null inserts a new event.
+     */
+    suspend fun upsertEvent(calendarId: Long, booking: BookingEntity, unitName: String?, existingEventId: Long? = null): CalendarEventRef?
     suspend fun deleteEvent(eventId: Long): Boolean
 }
 
@@ -141,20 +145,21 @@ class AndroidCalendarGateway(private val resolver: ContentResolver) : CalendarGa
         }
     }
 
-    override suspend fun createCalendar(accountName: String, accountType: String): CreatedCalendar? =
+    override suspend fun createCalendar(accountName: String, accountType: String, displayName: String): CreatedCalendar? =
         withContext(Dispatchers.IO) {
-            val first = insertCalendar(accountName, accountType)
-            if (first != null) return@withContext CreatedCalendar(first, accountName, accountType, CALENDAR_NAME, accountName)
+            val name = displayName.trim().ifEmpty { CALENDAR_NAME }.take(MAX_CALENDAR_NAME_LENGTH)
+            val first = insertCalendar(accountName, accountType, name)
+            if (first != null) return@withContext CreatedCalendar(first, accountName, accountType, name, accountName)
             if (accountType == CalendarContract.ACCOUNT_TYPE_LOCAL) {
                 // Some providers expect the conventional "local" account name for local calendars.
-                val alternate = if (accountName == "local") "Homestay Diary" else "local"
-                val second = insertCalendar(alternate, accountType)
-                if (second != null) return@withContext CreatedCalendar(second, alternate, accountType, CALENDAR_NAME, alternate)
+                val alternate = if (accountName == "local") CALENDAR_NAME else "local"
+                val second = insertCalendar(alternate, accountType, name)
+                if (second != null) return@withContext CreatedCalendar(second, alternate, accountType, name, alternate)
             }
             null
         }
 
-    private fun insertCalendar(accountName: String, accountType: String): Long? {
+    private fun insertCalendar(accountName: String, accountType: String, calendarName: String): Long? {
         return try {
             val uri = CalendarContract.Calendars.CONTENT_URI.buildUpon()
                 .appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
@@ -164,8 +169,8 @@ class AndroidCalendarGateway(private val resolver: ContentResolver) : CalendarGa
             val values = ContentValues().apply {
                 put(CalendarContract.Calendars.ACCOUNT_NAME, accountName)
                 put(CalendarContract.Calendars.ACCOUNT_TYPE, accountType)
-                put(CalendarContract.Calendars.NAME, CALENDAR_NAME)
-                put(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME, CALENDAR_NAME)
+                put(CalendarContract.Calendars.NAME, calendarName)
+                put(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME, calendarName)
                 put(CalendarContract.Calendars.CALENDAR_COLOR, DEFAULT_CALENDAR_COLOR)
                 put(CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL, CalendarContract.Calendars.CAL_ACCESS_OWNER)
                 put(CalendarContract.Calendars.OWNER_ACCOUNT, accountName)
@@ -336,7 +341,8 @@ class AndroidCalendarGateway(private val resolver: ContentResolver) : CalendarGa
     override suspend fun upsertEvent(
         calendarId: Long,
         booking: BookingEntity,
-        unitName: String?
+        unitName: String?,
+        existingEventId: Long?
     ): CalendarEventRef? = withContext(Dispatchers.IO) {
         val snapshot = BookingSync.snapshotOf(booking)
         try {
@@ -363,16 +369,15 @@ class AndroidCalendarGateway(private val resolver: ContentResolver) : CalendarGa
                 )
             }
 
-            val existingId = booking.calendarEventId
-            if (existingId != null) {
+            if (existingEventId != null) {
                 val rows = resolver.update(
-                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, existingId),
+                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, existingEventId),
                     values,
                     null,
                     null
                 )
                 if (rows > 0) {
-                    return@withContext CalendarEventRef(existingId, readUid(existingId))
+                    return@withContext CalendarEventRef(existingEventId, readUid(existingEventId))
                 }
                 // The event vanished (for example it was deleted in another calendar app). Insert a fresh one.
             }
@@ -422,6 +427,7 @@ class AndroidCalendarGateway(private val resolver: ContentResolver) : CalendarGa
 
     companion object {
         const val CALENDAR_NAME = "Homestay Diary"
+        const val MAX_CALENDAR_NAME_LENGTH = 60
         const val DEFAULT_CALENDAR_COLOR = 0xFF00796B.toInt()
         private const val EVENTS_STATUS_CANCELED = 2
     }
