@@ -4,8 +4,10 @@
     <!-- Calendar sync uses the phone's own calendar storage. No Google API calls. -->
     <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.WRITE_CALENDAR" />
-    <!-- Only used to fetch iCal links that the user explicitly adds. -->
+    <!-- Used to fetch iCal links that the user explicitly adds and, only when requested, GitHub releases. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Used only to open the installer for a signed update APK downloaded from GitHub Releases. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:name=".HomestayDiaryApp"
@@ -33,6 +35,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Shares a downloaded update APK from cacheDir/updates with the system installer. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
     </application>
 
 </manifest>

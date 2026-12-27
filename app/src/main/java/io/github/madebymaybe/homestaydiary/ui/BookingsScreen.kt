@@ -251,7 +251,7 @@ fun BookingsScreen(
             item(key = "list-header") {
                 Text(
                     text = if (searching) {
-                        "Search results (${visible.size}) \u2014 all months"
+                        "Search results (${visible.size}): all months"
                     } else {
                         "Bookings in ${UiFormat.monthTitle(yearMonth)} (${visible.size})"
                     },

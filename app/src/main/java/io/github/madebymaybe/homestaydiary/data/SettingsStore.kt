@@ -24,7 +24,15 @@ data class AppSettings(
     /** Persisted manual checkmarks from the per-room "Set up go-mmt" wizard (see [GoMmtWizard.key]). */
     val wizardProgress: Set<String> = emptySet(),
     /** Last privacy mode used per calendar id, kept even after that calendar's slot is removed. */
-    val calendarPrivacyDefaults: Map<Long, Boolean> = emptyMap()
+    val calendarPrivacyDefaults: Map<Long, Boolean> = emptyMap(),
+    /** Room a ticked mirrored device calendar blocks; absent/null = Whole Villa. */
+    val deviceCalendarMappings: Map<Long, Long?> = emptyMap(),
+    /** Opt-in weekly update check against GitHub releases. */
+    val updateAutoCheck: Boolean = false,
+    val updateAvailableVersion: String? = null,
+    val updateAvailableHtmlUrl: String? = null,
+    val updateAvailableApkUrl: String? = null,
+    val updateLastCheckedAt: Long = 0L
 ) {
     val connectedSlots: List<CalendarSlot> get() = calendarSlots.filter { it.isConnected }
     val isAnyCalendarConnected: Boolean get() = calendarSlots.any { it.isConnected }
@@ -110,7 +118,13 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
         lastSyncRunAt = prefs.getLong(KEY_LAST_SYNC_RUN_AT, 0L),
         deviceSourceCalendarIds = readDeviceIds(),
         wizardProgress = prefs.getStringSet(KEY_WIZARD_PROGRESS, emptySet())?.toSet() ?: emptySet(),
-        calendarPrivacyDefaults = readCalendarPrivacyDefaults()
+        calendarPrivacyDefaults = readCalendarPrivacyDefaults(),
+        deviceCalendarMappings = readDeviceCalendarMappings(),
+        updateAutoCheck = prefs.getBoolean(KEY_UPDATE_AUTO_CHECK, false),
+        updateAvailableVersion = prefs.getString(KEY_UPDATE_AVAILABLE_VERSION, null),
+        updateAvailableHtmlUrl = prefs.getString(KEY_UPDATE_AVAILABLE_HTML_URL, null),
+        updateAvailableApkUrl = prefs.getString(KEY_UPDATE_AVAILABLE_APK_URL, null),
+        updateLastCheckedAt = prefs.getLong(KEY_UPDATE_LAST_CHECKED_AT, 0L)
     ).let { settings ->
         val connectedIds = settings.calendarSlots.filter { it.isConnected }.map { it.calendarId }.toSet()
         settings.copy(deviceSourceCalendarIds = settings.deviceSourceCalendarIds - connectedIds)
@@ -163,6 +177,12 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
     private fun encodeCalendarPrivacyDefaults(map: Map<Long, Boolean>): Set<String> =
         map.map { (id, value) -> "$id=$value" }.toSet()
 
+    private fun readDeviceCalendarMappings(): Map<Long, Long?> =
+        DeviceCalendarMappingCodec.decode(prefs.getStringSet(KEY_DEVICE_CALENDAR_MAPPINGS, emptySet()))
+
+    private fun encodeDeviceCalendarMappings(map: Map<Long, Long?>): Set<String> =
+        DeviceCalendarMappingCodec.encode(map)
+
     @Synchronized
     private fun update(transform: (AppSettings) -> AppSettings) {
         val raw = transform(_settings.value)
@@ -178,6 +198,12 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
             .putStringSet(KEY_DEVICE_CALENDARS, next.deviceSourceCalendarIds.map { it.toString() }.toSet())
             .putStringSet(KEY_WIZARD_PROGRESS, next.wizardProgress)
             .putStringSet(KEY_CALENDAR_PRIVACY, encodeCalendarPrivacyDefaults(next.calendarPrivacyDefaults))
+            .putStringSet(KEY_DEVICE_CALENDAR_MAPPINGS, encodeDeviceCalendarMappings(next.deviceCalendarMappings))
+            .putBoolean(KEY_UPDATE_AUTO_CHECK, next.updateAutoCheck)
+            .putString(KEY_UPDATE_AVAILABLE_VERSION, next.updateAvailableVersion)
+            .putString(KEY_UPDATE_AVAILABLE_HTML_URL, next.updateAvailableHtmlUrl)
+            .putString(KEY_UPDATE_AVAILABLE_APK_URL, next.updateAvailableApkUrl)
+            .putLong(KEY_UPDATE_LAST_CHECKED_AT, next.updateLastCheckedAt)
             .apply()
     }
 
@@ -227,6 +253,25 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
         it.copy(deviceSourceCalendarIds = ids)
     }
 
+    override fun deviceCalendarUnitId(calendarId: Long): Long? = current.deviceCalendarMappings[calendarId]
+
+    /** Persists which room a mirrored device calendar blocks (null = Whole Villa). */
+    fun setDeviceCalendarMapping(calendarId: Long, unitId: Long?) = update {
+        it.copy(deviceCalendarMappings = it.deviceCalendarMappings + (calendarId to unitId))
+    }
+
+    fun setUpdateAutoCheck(enabled: Boolean) = update { it.copy(updateAutoCheck = enabled) }
+
+    fun setUpdateAvailable(version: String?, htmlUrl: String?, apkUrl: String?) = update {
+        it.copy(
+            updateAvailableVersion = version,
+            updateAvailableHtmlUrl = htmlUrl,
+            updateAvailableApkUrl = apkUrl
+        )
+    }
+
+    fun setUpdateLastCheckedAt(millis: Long) = update { it.copy(updateLastCheckedAt = millis) }
+
     override fun rememberedShareOnlyDates(calendarId: Long): Boolean? =
         current.calendarPrivacyDefaults[calendarId]
 
@@ -264,6 +309,12 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
         private const val KEY_DEVICE_CALENDARS = "device_calendars"
         private const val KEY_WIZARD_PROGRESS = "go_mmt_wizard_v4"
         private const val KEY_CALENDAR_PRIVACY = "calendar_privacy_v4"
+        private const val KEY_DEVICE_CALENDAR_MAPPINGS = "device_calendar_mappings_v5"
+        private const val KEY_UPDATE_AUTO_CHECK = "update_auto_check"
+        private const val KEY_UPDATE_AVAILABLE_VERSION = "update_available_version"
+        private const val KEY_UPDATE_AVAILABLE_HTML_URL = "update_available_html_url"
+        private const val KEY_UPDATE_AVAILABLE_APK_URL = "update_available_apk_url"
+        private const val KEY_UPDATE_LAST_CHECKED_AT = "update_last_checked_at"
 
         // Legacy v0.1/v0.2 single-calendar keys. Read once for the migration, never written again.
         private const val KEY_CALENDAR_ID = "calendar_id"

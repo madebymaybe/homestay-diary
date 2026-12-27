@@ -9,9 +9,10 @@ On your phone, in the app's private storage:
 - your property name and room names/colours
 - bookings (guest name, phone number, dates, guest counts, amounts, source, status, notes)
 - booking source labels, links (URLs) and the blocked dates downloaded from them
-- which calendar on your phone you connected (its account, type and display name), the time of the last sync, and which other calendars you chose to mirror
+- which calendar on your phone you connected (its account, type and display name), the time of the last sync, whether "Share only dates" is on, and which other calendars you chose to mirror and which room each mirrored calendar blocks
 - calendar event ids needed to update or delete events the app created
 - small "deletion tombstones" (a local booking id and, when known, a calendar event id) so a calendar event that could not be removed immediately is never re-imported as a new booking; tombstones older than 30 days that do not belong to the currently connected calendar are forgotten automatically
+- update settings (whether weekly checks are on, the latest version/URLs found, last checked time) and a downloaded update APK in the app's cache, where it stays until installed, replaced or cleared (for example when a check finds you are already up to date)
 
 This data is not sent to the developer or to any third party. The app has no user accounts, no login, no analytics, no crash-reporting SDK, no advertising and no tracking.
 
@@ -28,10 +29,18 @@ To move or safeguard your data, use **Settings → Backup**:
 
 The app makes network requests **only** to:
 
-1. download the iCal/ICS links that you add under **Settings → External booking sources** (and any redirect or host those links point to), and
-2. let your phone's own calendar account sync the calendar you connected (this is done by Android and your calendar provider, not by the app calling Google).
+1. download the iCal/ICS links that you add under **Settings → Booking website links (iCal)** (and any redirect or host those links point to),
+2. let your phone's own calendar account sync the calendar you connected (this is done by Android and your calendar provider, not by the app calling Google),
+3. when you tap **Check for updates** (or enable the off-by-default weekly check), GitHub's public releases API at `https://api.github.com/repos/madebymaybe/homestay-diary/releases/latest`, and
+4. if you choose **Download & install** (or the updater downloads a release APK), the APK asset listed on that GitHub release, over HTTPS only.
+
+The GitHub requests send no personal data or identifiers — they are ordinary HTTPS requests with the app version as the User-Agent. The downloaded APK is validated (package name and signing certificate) before Android's installer is opened.
 
 Some older booking or OTA links use plain `http://`. Homestay Diary allows cleartext HTTP for those legacy links, which means that request is not encrypted in transit. Use an `https://` link whenever the source offers one.
+
+## Installing updates
+
+The `REQUEST_INSTALL_PACKAGES` permission is declared only so the app can open Android's installer for a signed Homestay Diary update APK that you explicitly downloaded from GitHub Releases. The app never installs anything silently. Android asks you to allow "Install unknown apps" for Homestay Diary the first time; the APK is shared with the installer through a non-exported FileProvider from the app's cache directory.
 
 ## Calendar permission
 

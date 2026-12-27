@@ -109,8 +109,14 @@ import io.github.madebymaybe.homestaydiary.sync.CalendarSlotLogic
 import io.github.madebymaybe.homestaydiary.sync.GoMmtWizard
 import io.github.madebymaybe.homestaydiary.sync.GoMmtWizardState
 import io.github.madebymaybe.homestaydiary.sync.HttpIcalFetcher
+import io.github.madebymaybe.homestaydiary.sync.MirroredCalendar
 import io.github.madebymaybe.homestaydiary.sync.RoomProtection
 import io.github.madebymaybe.homestaydiary.sync.RoomProtectionStatus
+import io.github.madebymaybe.homestaydiary.update.UpdateCheckResult
+import io.github.madebymaybe.homestaydiary.update.UpdateChecker
+import io.github.madebymaybe.homestaydiary.update.UpdateDownloadResult
+import io.github.madebymaybe.homestaydiary.update.UpdateInstallResult
+import io.github.madebymaybe.homestaydiary.update.UpdateUrlPolicy
 import io.github.madebymaybe.homestaydiary.ui.components.AppCard
 import io.github.madebymaybe.homestaydiary.ui.components.CardActionButton
 import io.github.madebymaybe.homestaydiary.ui.components.EmptyStateCard
@@ -204,6 +210,30 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var showAddFeedSheet by rememberSaveable { mutableStateOf(false) }
     var addFeedPrefillLabel by rememberSaveable { mutableStateOf("") }
     var addFeedPrefillUnitValue by rememberSaveable { mutableStateOf(WHOLE_VILLA_CHIP_VALUE) }
+    var wizardUnitId by rememberSaveable { mutableStateOf(-1L) }
+    var testHoldResult by remember { mutableStateOf<TestHoldResult?>(null) }
+    val mirroredCalendars: List<MirroredCalendar> = remember(
+        settings.deviceSourceCalendarIds,
+        settings.deviceCalendarMappings,
+        allCalendars,
+        blocks
+    ) {
+        // Fallback names from stored mirrored blocks (sourceKey "calendar:<id>") when the calendar
+        // list is unavailable (permission off / not loaded yet).
+        val blockNames = blocks
+            .filter { it.feedId == null && it.sourceKey?.startsWith("calendar:") == true }
+            .associate { it.sourceKey.orEmpty() to it.sourceLabel.trim() }
+        settings.deviceSourceCalendarIds.map { id ->
+            val info = allCalendars.firstOrNull { it.id == id }
+            val fallbackName = blockNames["calendar:$id"]?.takeIf { it.isNotEmpty() }
+                ?: "Google Calendar"
+            MirroredCalendar(
+                id = id,
+                displayName = info?.displayName?.takeIf { it.isNotBlank() } ?: fallbackName,
+                unitId = settings.deviceCalendarMappings[id]
+            )
+        }
+    }
     val openAddFeedSheet: (AddFeedPrefill) -> Unit = { prefill ->
         addFeedPrefillLabel = prefill.label
         addFeedPrefillUnitValue = prefill.unitId ?: WHOLE_VILLA_CHIP_VALUE
@@ -371,6 +401,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     SectionTitle("Rooms")
                     RoomsCard(
                         viewModel = viewModel,
+                        settings = settings,
                         units = units,
                         bookings = bookings,
                         feeds = feeds,
@@ -391,11 +422,13 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         settings = settings,
                         units = units,
                         feeds = feeds,
+                        mirroredCalendars = mirroredCalendars,
                         snackbarHostState = snackbarHostState,
                         onRequestSlotConnect = requestSlotConnect,
                         onRequestAddFeed = { unit ->
                             openAddFeedSheet(GoMmtWizard.addFeedPrefillForRoom(unit.name, unit.id))
                         },
+                        onSetupGoMmt = { unit -> wizardUnitId = unit.id },
                         hasPermission = hasCalendarPermission,
                         permissionPermanentlyDenied = calendarPermissionPermanentlyDenied,
                         onOpenAppSettings = openAppSettings
@@ -406,7 +439,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSectionHeader(
                         title = "Booking website links (iCal)",
-                        subtitle = "The app downloads these links itself every 6 hours \u2014 Google Calendar is not involved. " +
+                        subtitle = "The app downloads these links itself every 6 hours. Google Calendar is not involved. " +
                             "go-mmt gives one link per room: add each link separately and map it to that room."
                     )
                     SourcesCard(
@@ -424,12 +457,13 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSectionHeader(
                         title = "Mirror another calendar (read-only)",
-                        subtitle = "Use this only when a booking website gives you no link to paste: subscribe to its link in Google Calendar, " +
-                            "then tick that calendar here. Updates arrive at Google's slower pace (often hours), and every event blocks the Whole Villa."
+                        subtitle = "Use this when a booking website gives you no link to paste, or when you followed go-mmt's \"paste into Google Calendar\" step: " +
+                            "tick that calendar here and choose which room it blocks under Blocks. Updates arrive at Google's slower pace (often hours)."
                     )
                     DeviceCalendarsCard(
                         viewModel = viewModel,
                         settings = settings,
+                        units = units,
                         allCalendars = allCalendars,
                         calendarsLoaded = calendarsLoaded,
                         hasPermission = hasCalendarPermission,
@@ -446,7 +480,11 @@ fun SettingsScreen(viewModel: MainViewModel) {
             item(key = "about") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionTitle("About")
-                    AboutCard()
+                    AboutCard(
+                        viewModel = viewModel,
+                        settings = settings,
+                        snackbarHostState = snackbarHostState
+                    )
                 }
             }
         }
@@ -471,6 +509,87 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 }
             )
         }
+    }
+
+    // ---------------- "Set up go-mmt" bottom sheet (root level, per room) ----------------
+    val wizardUnit = units.firstOrNull { it.id == wizardUnitId }
+    if (wizardUnit != null) {
+        val template = CalendarSlot.room(wizardUnit.id)
+        val slot = settings.slot(template.slotKey) ?: template
+        val wizardState = GoMmtWizard.stateFor(
+            unitId = wizardUnit.id,
+            slots = settings.calendarSlots,
+            feeds = feeds,
+            progress = settings.wizardProgress,
+            mirroredCalendars = mirroredCalendars
+        )
+        val wizardSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { wizardUnitId = -1L },
+            sheetState = wizardSheetState
+        ) {
+            GoMmtSetupWizardContent(
+                unit = wizardUnit,
+                slot = slot,
+                state = wizardState,
+                onClose = { wizardUnitId = -1L },
+                onToggleStep = { step, done -> viewModel.setWizardStep(wizardUnit.id, step, done) },
+                onConnectCalendar = {
+                    wizardUnitId = -1L
+                    requestSlotConnect(template)
+                },
+                onAddBookingLink = {
+                    wizardUnitId = -1L
+                    openAddFeedSheet(GoMmtWizard.addFeedPrefillForRoom(wizardUnit.name, wizardUnit.id))
+                },
+                onSendTestHold = {
+                    wizardUnitId = -1L
+                    scope.launch {
+                        val result = viewModel.sendTestHold(wizardUnit.id)
+                        if (result.ok) testHoldResult = result else snackbarHostState.showSnackbar(result.message)
+                    }
+                }
+            )
+        }
+    }
+
+    val hold = testHoldResult
+    if (hold != null) {
+        val dateText = hold.startEpochDay?.let { " on ${UiFormat.dayMonth(it)}" } ?: ""
+        val what = if (hold.existing) "Test hold already set" else "Test hold created"
+        val oldHold = hold.startEpochDay != null && hold.startEpochDay < LocalDate.now().toEpochDay()
+        val guidance = if (oldHold) {
+            "This hold's date is in the past. Check go-mmt directly, or remove it when you're done."
+        } else {
+            "Check go-mmt in a few hours. Those dates for this room should show blocked. " +
+                "Tap 'Remove test hold' when you're done."
+        }
+        AlertDialog(
+            onDismissRequest = { testHoldResult = null },
+            title = { Text(if (hold.existing) "Test hold already set" else "Test hold sent") },
+            text = { Text("$what for ${hold.unitName}$dateText. $guidance") },
+            confirmButton = {
+                TextButton(onClick = { testHoldResult = null }) {
+                    Text("Done", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    val unitId = hold.unitId
+                    testHoldResult = null
+                    scope.launch {
+                        val message = viewModel.removeTestHold(unitId)
+                        snackbarHostState.showSnackbar(message)
+                    }
+                }) {
+                    Text(
+                        "Remove test hold",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        )
     }
 
     // ---------------- Blocking progress while a backup is being read, saved, imported or synced ----------------
@@ -584,7 +703,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "Never pick the calendar that holds a booking website's subscription \u2014 its events would be imported as your bookings.",
+                        "Never pick the calendar that holds a booking website's subscription. Its events would be imported as your bookings.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -758,6 +877,7 @@ private fun PropertyCard(viewModel: MainViewModel, propertyName: String) {
 @Composable
 private fun RoomsCard(
     viewModel: MainViewModel,
+    settings: AppSettings,
     units: List<UnitEntity>,
     bookings: List<BookingEntity>,
     feeds: List<IcalFeedEntity>,
@@ -815,10 +935,15 @@ private fun RoomsCard(
                                     val bookingCount = bookings.count { it.unitId == unit.id }
                                     val feedCount = feeds.count { it.unitId == unit.id }
                                     val blockCount = blocks.count { it.unitId == unit.id }
+                                    val mirroredMapping = settings.deviceSourceCalendarIds.any { id ->
+                                        settings.deviceCalendarMappings[id] == unit.id
+                                    }
                                     if (units.size <= 1) {
                                         blockedMessage = "${unit.name} cannot be deleted because at least one room is needed."
                                     } else if (bookingCount > 0) {
                                         blockedMessage = "${unit.name} cannot be deleted because $bookingCount ${if (bookingCount == 1) "booking uses" else "bookings use"} it. Move or delete those bookings first."
+                                    } else if (mirroredMapping) {
+                                        blockedMessage = "A mirrored calendar is set to block this room. Change it under Mirror another calendar first."
                                     } else if (feedCount > 0 || blockCount > 0) {
                                         blockedMessage = "${unit.name} cannot be deleted because an external booking source is mapped to it. Change or delete that source first."
                                     } else {
@@ -993,9 +1118,11 @@ private fun CalendarSyncCard(
     settings: AppSettings,
     units: List<UnitEntity>,
     feeds: List<IcalFeedEntity>,
+    mirroredCalendars: List<MirroredCalendar>,
     snackbarHostState: SnackbarHostState,
     onRequestSlotConnect: (CalendarSlot) -> Unit,
     onRequestAddFeed: (UnitEntity) -> Unit,
+    onSetupGoMmt: (UnitEntity) -> Unit,
     hasPermission: Boolean,
     permissionPermanentlyDenied: Boolean,
     onOpenAppSettings: () -> Unit
@@ -1004,8 +1131,6 @@ private fun CalendarSyncCard(
     var disconnectTarget by remember { mutableStateOf<CalendarSlot?>(null) }
     var showAcceptDeletionsConfirm by remember { mutableStateOf(false) }
     var showGoMmtHelp by remember { mutableStateOf(false) }
-    var wizardUnitId by rememberSaveable { mutableStateOf(-1L) }
-    var testHoldResult by remember { mutableStateOf<TestHoldResult?>(null) }
     var connectionProblems by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var connectionCheckKey by remember { mutableStateOf(0) }
     val outOfSync by viewModel.calendarOutOfSync.collectAsStateWithLifecycle()
@@ -1039,7 +1164,7 @@ private fun CalendarSyncCard(
             }
             if (!hasPermission && (anyConnected || permissionPermanentlyDenied)) {
                 Text(
-                    text = if (anyConnected) "Calendar access is off \u2014 turn on in settings to keep syncing." else "Calendar access is off \u2014 turn on in settings to use calendar sync.",
+                    text = if (anyConnected) "Calendar access is off. Turn it on in settings to keep syncing." else "Calendar access is off. Turn it on in settings to use calendar sync.",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.error
                 )
@@ -1098,7 +1223,12 @@ private fun CalendarSyncCard(
             activeUnits.forEach { unit ->
                 val template = CalendarSlot.room(unit.id)
                 val slot = settings.slot(template.slotKey) ?: template
-                val protection = RoomProtection.statusForRoom(unit.id, settings.calendarSlots, feeds)
+                val protection = RoomProtection.statusForRoom(
+                    unitId = unit.id,
+                    slots = settings.calendarSlots,
+                    feeds = feeds,
+                    mirroredCalendars = mirroredCalendars
+                )
                 SlotRow(
                     slot = slot,
                     unit = unit,
@@ -1115,7 +1245,7 @@ private fun CalendarSyncCard(
                         }
                     },
                     protection = protection,
-                    onSetupGoMmt = { wizardUnitId = unit.id }
+                    onSetupGoMmt = { onSetupGoMmt(unit) }
                 )
             }
             val sharedTemplate = CalendarSlot.shared()
@@ -1242,81 +1372,6 @@ private fun CalendarSyncCard(
     if (showGoMmtHelp) {
         GoMmtTwoWayHelpDialog(onDismiss = { showGoMmtHelp = false })
     }
-
-    val wizardUnit = unitsById[wizardUnitId]
-    if (wizardUnit != null) {
-        val template = CalendarSlot.room(wizardUnit.id)
-        val slot = settings.slot(template.slotKey) ?: template
-        val wizardState = GoMmtWizard.stateFor(
-            unitId = wizardUnit.id,
-            slots = settings.calendarSlots,
-            feeds = feeds,
-            progress = settings.wizardProgress
-        )
-        GoMmtSetupWizardDialog(
-            unit = wizardUnit,
-            slot = slot,
-            state = wizardState,
-            onDismiss = { wizardUnitId = -1L },
-            onToggleStep = { step, done -> viewModel.setWizardStep(wizardUnit.id, step, done) },
-            onConnectCalendar = {
-                wizardUnitId = -1L
-                onRequestSlotConnect(template)
-            },
-            onAddBookingLink = {
-                wizardUnitId = -1L
-                onRequestAddFeed(wizardUnit)
-            },
-            onSendTestHold = {
-                wizardUnitId = -1L
-                scope.launch {
-                    val result = viewModel.sendTestHold(wizardUnit.id)
-                    if (result.ok) testHoldResult = result else snackbarHostState.showSnackbar(result.message)
-                }
-            }
-        )
-    }
-
-    val hold = testHoldResult
-    if (hold != null) {
-        val dateText = hold.startEpochDay?.let { " on ${UiFormat.dayMonth(it)}" } ?: ""
-        val what = if (hold.existing) "Test hold already set" else "Test hold created"
-        val oldHold = hold.startEpochDay != null && hold.startEpochDay < LocalDate.now().toEpochDay()
-        val guidance = if (oldHold) {
-            "This hold's date is in the past. Check go-mmt directly, or remove it when you're done."
-        } else {
-            "Check go-mmt in a few hours \u2014 that room should show those dates blocked. " +
-                "Tap 'Remove test hold' when you're done."
-        }
-        AlertDialog(
-            onDismissRequest = { testHoldResult = null },
-            title = { Text(if (hold.existing) "Test hold already set" else "Test hold sent") },
-            text = {
-                Text("$what for ${hold.unitName}$dateText. $guidance")
-            },
-            confirmButton = {
-                TextButton(onClick = { testHoldResult = null }) {
-                    Text("Done", style = MaterialTheme.typography.labelLarge)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    val unitId = hold.unitId
-                    testHoldResult = null
-                    scope.launch {
-                        val message = viewModel.removeTestHold(unitId)
-                        snackbarHostState.showSnackbar(message)
-                    }
-                }) {
-                    Text(
-                        "Remove test hold",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-        )
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1332,9 +1387,8 @@ private fun SlotRow(
     onSetupGoMmt: (() -> Unit)? = null
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surface,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1423,18 +1477,11 @@ private fun SlotRow(
                 )
             }
             if (protection != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = protection.outboundLine,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = protection.inboundLine,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+                Text(
+                    text = protection.summaryLine,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
                 protection.guidance?.let { guidance ->
                     Text(
                         text = guidance,
@@ -1455,164 +1502,210 @@ private fun SlotRow(
 }
 
 @Composable
-private fun GoMmtSetupWizardDialog(
+private fun GoMmtSetupWizardContent(
     unit: UnitEntity,
     slot: CalendarSlot,
     state: GoMmtWizardState,
-    onDismiss: () -> Unit,
+    onClose: () -> Unit,
     onToggleStep: (String, Boolean) -> Unit,
     onConnectCalendar: () -> Unit,
     onAddBookingLink: () -> Unit,
     onSendTestHold: () -> Unit
 ) {
     val context = LocalContext.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Set up go-mmt for ${unit.name}") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    "1. Create and copy this room's Google calendar (on a computer or laptop)",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    "Open Google Calendar on the web \u2192 create a calendar for this room (for example 'HD \u2014 ${unit.name}') " +
-                        "\u2192 Settings and sharing \u2192 Secret address in iCal format \u2192 copy it. " +
-                        "(The Secret address ends in /basic.ics \u2014 go-mmt accepts it; you do NOT need to make the calendar public.)",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                SecondaryButton(
-                    text = "Open Google Calendar",
-                    onClick = { openWebPage(context, GoMmtWizard.GOOGLE_CALENDAR_SETTINGS_URL) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                WizardCheckRow(
-                    text = "I created the calendar and copied its address",
-                    checked = state.calendarCopied,
-                    onCheckedChange = { onToggleStep(GoMmtWizard.STEP_CALENDAR_COPIED, it) }
-                )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Set up go-mmt for ${unit.name}",
+            style = MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = "In go-mmt: open this room \u2192 choose Google Calendar \u2192 steps 2 and 3. Follow the four steps below in order.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
+        // Step 1: connect the room's Google calendar (prerequisite for go-mmt step 3).
+        Text(
+            text = "1. Connect this room's Google calendar in the app",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = "On a computer or laptop, open Google Calendar on the web and create the room's calendar (for example 'HD - ${unit.name}'). " +
+                "Open Settings and sharing, then copy its Secret address in iCal format.",
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Text(
+            text = "The Secret address ends in /basic.ics. That is exactly what go-mmt's Import Calendar accepts; you do not need to make the calendar public. " +
+                "If you do make it public, first turn on Share only dates for this room (or use See only free/busy).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        SecondaryButton(
+            text = "Open Google Calendar",
+            onClick = { openWebPage(context, GoMmtWizard.GOOGLE_CALENDAR_SETTINGS_URL) },
+            modifier = Modifier.fillMaxWidth()
+        )
+        WizardCheckRow(
+            text = "I created the calendar and copied its Secret address",
+            checked = state.calendarCopied,
+            onCheckedChange = { onToggleStep(GoMmtWizard.STEP_CALENDAR_COPIED, it) }
+        )
+        if (state.calendarConnected) {
+            Text(
+                "\u2713 Connected: ${slot.displayName.ifBlank { "Calendar" }}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (!slot.shareOnlyDates) {
                 Text(
-                    "2. Connect this room's calendar in the app",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                if (state.calendarConnected) {
-                    Text(
-                        "\u2713 Connected: ${slot.displayName.ifBlank { "Calendar" }}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    if (!slot.shareOnlyDates) {
-                        Text(
-                            "Tip: if you make this calendar public, turn on 'Share only dates' on this room's row so guest names, phone numbers and amounts stay hidden.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                } else {
-                    SecondaryButton(
-                        text = "Connect calendar for ${unit.name}",
-                        onClick = onConnectCalendar,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                Text(
-                    "3. In go-mmt, paste the address",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    "In go-mmt: open this room \u2192 Calendar \u2192 3. Import Calendar \u2192 Paste Calendar Link \u2192 paste the Secret address \u2192 Save.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "The app cannot copy the Secret address (Android does not expose it). Copy it in Google Calendar in step 1.",
+                    "Tip: if you make this calendar public, turn on Share only dates for this room so guest names, phone numbers and amounts stay hidden.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                WizardCheckRow(
-                    text = "I pasted it in go-mmt",
-                    checked = state.pastedInGoMmt,
-                    onCheckedChange = { onToggleStep(GoMmtWizard.STEP_PASTED_IN_GOMMT, it) }
-                )
-
-                Text(
-                    "4. Receive go-mmt's bookings in the app (recommended)",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                if (state.inbound) {
-                    Text(
-                        "\u2713 Booking website links reaching this room (${state.inboundLinkCount}): " +
-                            state.inboundLabels.joinToString(", "),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        "These links block dates in the app. For go-mmt's own bookings to appear here, make sure the list includes the go-mmt export link for this room (or a Whole Villa link).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    SecondaryButton(
-                        text = "Add booking website link for ${unit.name}",
-                        onClick = onAddBookingLink,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                if (state.calendarConnected) {
-                    Text(
-                        "5. Optional test",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    SecondaryButton(
-                        text = "Send a test hold for ${unit.name}",
-                        onClick = onSendTestHold,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text(
-                        "Check go-mmt in a few hours \u2014 that date should show blocked there.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close", style = MaterialTheme.typography.labelLarge)
+        } else {
+            SecondaryButton(
+                text = "Connect calendar for ${unit.name}",
+                onClick = onConnectCalendar,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // Step 2: go-mmt 2. Export Calendar, either route.
+        Text(
+            text = "2. go-mmt \u2192 2. Export Calendar: bring go-mmt's calendar into the app",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        if (state.inboundFeedCount == 0) {
+            SecondaryButton(
+                text = "Add go-mmt link for ${unit.name}",
+                onClick = onAddBookingLink,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        Text(
+            text = "Recommended: use the go-mmt export link here as a Booking website link. " +
+                "Or follow go-mmt's \"paste into Google Calendar \u2192 From URL\" steps, then come back here, open Mirror another calendar (below), tick that Google calendar and set its Blocks to ${unit.name}.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (state.inbound) {
+            Text(
+                "\u2713 Receiving now: ${state.inboundLabels.joinToString(", ")}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (state.bothRoutes) {
+                Text(
+                    "Both routes are active for this room. That is harmless; untick one (for example the mirrored calendar) if you want to keep it simple.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
-    )
+
+        // Step 3: go-mmt 3. Import Calendar.
+        Text(
+            text = "3. go-mmt \u2192 3. Import Calendar: paste this room's calendar address",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = "In go-mmt: open this room \u2192 3. Import Calendar \u2192 Paste Calendar Link \u2192 paste the room calendar's Secret iCal address (ends in /basic.ics) \u2192 Save.",
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Text(
+            text = "The app cannot copy the Secret address (Android does not expose it). Copy it from Google Calendar in step 1.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (!state.calendarConnected) {
+            Text(
+                text = "Connect this room's calendar in step 1 first. Then paste its Secret address in go-mmt and tick the box below.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+        WizardCheckRow(
+            text = "I pasted it in go-mmt",
+            checked = state.pastedInGoMmt,
+            enabled = state.calendarConnected,
+            onCheckedChange = { onToggleStep(GoMmtWizard.STEP_PASTED_IN_GOMMT, it) }
+        )
+        if (state.pastedInGoMmt && !state.calendarConnected) {
+            Text(
+                text = "Kept from before. Connect the room calendar again to re-enable.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Step 4: optional test.
+        if (state.calendarConnected) {
+            Text(
+                text = "4. Optional: send a test hold",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "Check go-mmt in a few hours. Those dates should show blocked for this room.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            SecondaryButton(
+                text = "Send a test hold for ${unit.name}",
+                onClick = onSendTestHold,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        SecondaryButton(
+            text = "Close",
+            onClick = onClose,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
 }
 
 @Composable
 private fun WizardCheckRow(
     text: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Checkbox,
+                onValueChange = onCheckedChange
+            )
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Checkbox(checked = checked, onCheckedChange = null)
+        Checkbox(checked = checked, enabled = enabled, onCheckedChange = null)
         Spacer(Modifier.width(8.dp))
-        Text(text = text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
@@ -1630,7 +1723,7 @@ private fun openWebPage(context: Context, url: String) {
 private fun GoMmtTwoWayHelpDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("How to connect go-mmt (two-way sync)") },
+        title = { Text("How go-mmt sync works") },
         text = {
             Column(
                 modifier = Modifier
@@ -1639,31 +1732,27 @@ private fun GoMmtTwoWayHelpDialog(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    "The easiest way: on each room's row under Your bookings \u2194 your calendars, tap Set up go-mmt for a step-by-step checklist with live status.",
+                    "The easiest way: on each room's row under Your bookings \u2194 your calendars, tap Set up go-mmt for the same steps as a checklist with live status.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
-                    "1. In Google Calendar on the web, create one calendar per room, for example \"HD \u2014 Room 1\". Open Settings and sharing and copy its Secret address in iCal format. The Secret address ends in /basic.ics and go-mmt accepts it \u2014 you do not need to make the calendar public.",
+                    "In go-mmt, open the room and choose Google Calendar. go-mmt then has two steps: 2. Export Calendar (go-mmt's link for you) and 3. Import Calendar (it wants your room calendar's link).",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
-                    "2. If a site insists on a public calendar: turn on \"Share only dates (hide guest details)\" for that room first, so events show only \"Booked\" and the dates (no guest name, phone or amounts). Otherwise use only \"See only free/busy (hide details)\" in Google Calendar.",
+                    "Step 1: In Google Calendar on the web, create one calendar per room (for example \"HD - Room 1\"), open Settings and sharing and copy its Secret address in iCal format. It ends in /basic.ics and passes go-mmt's .ics/.ical check; you do not need to make the calendar public. If you do make it public, turn on \"Share only dates (hide guest details)\" for that room first (or use \"See only free/busy\"). Then connect that calendar under Your bookings \u2194 your calendars.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
-                    "3. In this app: Settings \u2192 Your bookings \u2194 your calendars \u2192 Connect calendar for Room 1 \u2192 pick that room's calendar. Repeat for each room. A shared calendar for all bookings is optional.",
+                    "Step 2 (go-mmt \u2192 2. Export Calendar): either add the go-mmt export link under Booking website links (iCal) mapped to that room (recommended), or follow go-mmt's \"paste into Google Calendar \u2192 From URL\" steps, then tick that calendar under Mirror another calendar and set its Blocks to that room.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
-                    "4. In go-mmt: open that room \u2192 Calendar \u2192 3. Import Calendar \u2192 Paste Calendar Link \u2192 paste the room's Secret address \u2192 Save. go-mmt checks that the link looks like an iCal address (.ics / .ical); the Secret address ending in /basic.ics passes that check.",
+                    "Step 3 (go-mmt \u2192 3. Import Calendar): in go-mmt open the room \u2192 3. Import Calendar \u2192 Paste Calendar Link \u2192 paste the room calendar's Secret address (ends in /basic.ics) \u2192 Save.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
-                    "5. Better: also add each room's go-mmt export link under Booking website links (iCal) and map it to that room, so the app fetches go-mmt directly (Google is not involved). Do not also subscribe go-mmt into the same Google calendar.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "6. Allow a few hours for go-mmt to re-fetch the calendar. For same-day direct bookings, still message go-mmt manually. Holds block go-mmt too: a direct booking for one room blocks that room's dates, and a whole-villa booking blocks every room. Use \"Send a test hold\" in the room's Set up go-mmt checklist to check.",
+                    "Allow a few hours for go-mmt to re-fetch. For same-day direct bookings, still message go-mmt manually. Holds block go-mmt too. Use \"Send a test hold\" in Set up go-mmt to check.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             }
@@ -2062,7 +2151,7 @@ private fun ClipboardSuggestionCard(
                     style = MaterialTheme.typography.bodyMedium
                 )
                 CalendarLinkKind.GOOGLE_ICAL -> Text(
-                    "This is a Google Calendar address (calendar.google.com). It belongs in go-mmt's 'Import Calendar' step, not here \u2014 the app downloads booking-website links. Pasting it here would show your own events as blocked guest bookings.",
+                    "This is a Google Calendar address (calendar.google.com). It belongs in go-mmt's 'Import Calendar' step, not here. The app downloads booking-website links; pasting it here would show your own events as blocked guest bookings.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 CalendarLinkKind.OTHER_URL -> Text(
@@ -2099,10 +2188,12 @@ private fun ClipboardSuggestionCard(
 
 private const val WHOLE_VILLA_CHIP_VALUE = -1L
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceCalendarsCard(
     viewModel: MainViewModel,
-    settings: io.github.madebymaybe.homestaydiary.data.AppSettings,
+    settings: AppSettings,
+    units: List<UnitEntity>,
     allCalendars: List<CalendarInfo>,
     calendarsLoaded: Boolean,
     hasPermission: Boolean,
@@ -2112,6 +2203,9 @@ private fun DeviceCalendarsCard(
     // Every connected slot calendar is excluded from read-only mirroring.
     val connectedCalendarIds = settings.calendarSlots.filter { it.isConnected }.map { it.calendarId }.toSet()
     val otherCalendars = allCalendars.filter { it.id !in connectedCalendarIds }
+    val activeUnits = remember(units) {
+        units.filter { it.isActive }.sortedWith(compareBy({ it.sortOrder }, { it.id })).ifEmpty { units }
+    }
 
     AppCard {
         Column(
@@ -2119,7 +2213,7 @@ private fun DeviceCalendarsCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Ticked calendars (including their repeating events) are shown as grey Whole Villa blocks and cannot be edited here. Your connected Homestay Diary calendar is left out automatically.",
+                text = "Ticked calendars (including their repeating events) are shown as grey blocked dates and cannot be edited here. For each ticked calendar, choose which room it blocks under Blocks; the default is Whole Villa. Your connected Homestay Diary calendar is left out automatically.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2134,34 +2228,88 @@ private fun DeviceCalendarsCard(
                 else -> {
                     otherCalendars.forEach { calendar ->
                         val checked = calendar.id in settings.deviceSourceCalendarIds
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .toggleable(
-                                    value = checked,
-                                    role = Role.Checkbox,
-                                    onValueChange = { wantChecked ->
-                                        scope.launch {
-                                            viewModel.setDeviceCalendarSelected(calendar.id, wantChecked)
-                                            snackbarHostState.showSnackbar(
-                                                if (wantChecked) "Mirroring \"${calendar.displayName}\" as blocked dates." else "Stopped mirroring \"${calendar.displayName}\"."
-                                            )
-                                        }
-                                    }
-                                )
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Checkbox(checked = checked, onCheckedChange = null)
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(calendar.displayName, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-                                Text(
-                                    "${calendar.accountName} (${if (calendar.isLocal) "phone only" else calendar.accountType})",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .toggleable(
+                                        value = checked,
+                                        role = Role.Checkbox,
+                                        onValueChange = { wantChecked ->
+                                            scope.launch {
+                                                viewModel.setDeviceCalendarSelected(calendar.id, wantChecked)
+                                                snackbarHostState.showSnackbar(
+                                                    if (wantChecked) "Mirroring \"${calendar.displayName}\" as blocked dates." else "Stopped mirroring \"${calendar.displayName}\"."
+                                                )
+                                            }
+                                        }
+                                    )
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(checked = checked, onCheckedChange = null)
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(calendar.displayName, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                                    Text(
+                                        "${calendar.accountName} (${if (calendar.isLocal) "phone only" else calendar.accountType})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            if (checked) {
+                                val mappedUnitId = settings.deviceCalendarMappings[calendar.id]
+                                    ?.takeIf { id -> activeUnits.any { it.id == id } }
+                                val selectedChip = mappedUnitId ?: WHOLE_VILLA_CHIP_VALUE
+                                Text("Blocks:", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = selectedChip == WHOLE_VILLA_CHIP_VALUE,
+                                        onClick = {
+                                            scope.launch {
+                                                viewModel.setDeviceCalendarMapping(calendar.id, null)
+                                                snackbarHostState.showSnackbar(
+                                                    "${calendar.displayName} now blocks Whole Villa."
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.heightIn(min = 52.dp),
+                                        shape = RoundedCornerShape(14.dp),
+                                        label = { Text("Whole Villa", style = MaterialTheme.typography.labelLarge) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    )
+                                    activeUnits.forEach { unit ->
+                                        FilterChip(
+                                            selected = selectedChip == unit.id,
+                                            onClick = {
+                                                scope.launch {
+                                                    viewModel.setDeviceCalendarMapping(calendar.id, unit.id)
+                                                    snackbarHostState.showSnackbar(
+                                                        "${calendar.displayName} now blocks ${unit.name}."
+                                                    )
+                                                }
+                                            },
+                                            modifier = Modifier.heightIn(min = 52.dp),
+                                            shape = RoundedCornerShape(14.dp),
+                                            label = { Text(unit.name, style = MaterialTheme.typography.labelLarge) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -2288,11 +2436,35 @@ private fun BackupCard(
 }
 
 @Composable
-private fun AboutCard() {
+private fun AboutCard(
+    viewModel: MainViewModel,
+    settings: AppSettings,
+    snackbarHostState: SnackbarHostState
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var checking by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var downloadStage by remember { mutableStateOf<String?>(null) }
+    var checkMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var releaseNotes by remember { mutableStateOf<String?>(null) }
+    val storedVersion = settings.updateAvailableVersion
+    // Never show a remembered update that is no longer newer than the running app.
+    val availableVersion = storedVersion?.takeIf {
+        UpdateChecker.isStoredUpdateNewer(it, BuildConfig.VERSION_NAME)
+    }
+    val availableApkUrl = settings.updateAvailableApkUrl
+    val availableHtmlUrl = settings.updateAvailableHtmlUrl
+    val canOpenReleasePage = UpdateUrlPolicy.isAllowedReleasePageUrl(availableHtmlUrl)
+    // Wired so a stale stored update is pruned through the manager on About load too.
+    LaunchedEffect(storedVersion) {
+        viewModel.availableUpdate()
+    }
+
     AppCard {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text("Homestay Diary", style = MaterialTheme.typography.titleLarge)
             Text("Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyLarge)
@@ -2302,9 +2474,169 @@ private fun AboutCard() {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text("Licensed under GPL-3.0.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-            Spacer(Modifier.height(2.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .toggleable(
+                        value = settings.updateAutoCheck,
+                        enabled = !downloading,
+                        role = Role.Switch,
+                        onValueChange = { enabled ->
+                            viewModel.setAutoUpdateCheck(enabled)
+                            checkMessage = null
+                        }
+                    )
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Check for updates automatically",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        "Checks GitHub once a week and shows a notice here. Off by default. No personal data is sent.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(checked = settings.updateAutoCheck, onCheckedChange = null, enabled = !downloading)
+            }
+
+            if (availableVersion != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "Homestay Diary $availableVersion is available",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        val notes = releaseNotes
+                        if (!notes.isNullOrBlank()) {
+                            Text(
+                                "What's new",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .heightIn(max = 200.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                Text(
+                                    notes.take(2000),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                        PrimaryButton(
+                            text = if (downloading) (downloadStage ?: "Downloading\u2026") else "Download & install",
+                            onClick = {
+                                if (availableApkUrl.isNullOrBlank()) {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("This release has no APK attached. Use Open release page.")
+                                    }
+                                } else {
+                                    scope.launch {
+                                        downloading = true
+                                        downloadStage = "Downloading\u2026"
+                                        try {
+                                            when (val dl = viewModel.downloadUpdate(availableApkUrl)) {
+                                                is UpdateDownloadResult.Ready -> {
+                                                    downloadStage = "Opening installer\u2026"
+                                                    val result = viewModel.installUpdate(dl)
+                                                    val message = when (result) {
+                                                        is UpdateInstallResult.InstallerOpened -> result.message
+                                                        is UpdateInstallResult.NeedsPermission -> result.message
+                                                        is UpdateInstallResult.Error -> result.message
+                                                    }
+                                                    snackbarHostState.showSnackbar(message)
+                                                }
+                                                is UpdateDownloadResult.Failed -> {
+                                                    snackbarHostState.showSnackbar(dl.message)
+                                                }
+                                            }
+                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            snackbarHostState.showSnackbar(
+                                                "Couldn't download the update. Check your internet connection and try again."
+                                            )
+                                        } finally {
+                                            downloading = false
+                                            downloadStage = null
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !downloading,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        SecondaryButton(
+                            text = "Open release page",
+                            onClick = {
+                                if (canOpenReleasePage && availableHtmlUrl != null) {
+                                    openWebPage(context, availableHtmlUrl)
+                                }
+                            },
+                            enabled = !downloading && canOpenReleasePage,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            SecondaryButton(
+                text = when {
+                    checking -> "Checking for updates\u2026"
+                    else -> "Check for updates"
+                },
+                onClick = {
+                    scope.launch {
+                        checking = true
+                        checkMessage = null
+                        releaseNotes = null
+                        try {
+                            when (val result = viewModel.checkForUpdatesNow()) {
+                                is UpdateCheckResult.UpToDate ->
+                                    checkMessage = "You're on the latest version (${result.version})."
+                                is UpdateCheckResult.Available ->
+                                    releaseNotes = result.release.notes.trim().takeIf { it.isNotEmpty() }
+                                is UpdateCheckResult.Error ->
+                                    checkMessage = result.message
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            checkMessage = "Couldn't check for updates. Check your internet connection and try again."
+                        } finally {
+                            checking = false
+                        }
+                    }
+                },
+                enabled = !checking && !downloading,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (!checkMessage.isNullOrBlank()) {
+                Text(
+                    text = checkMessage.orEmpty(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
             Text(
-                "Privacy: All your data stays on this phone and in your own calendar and booking sources. The app has no servers, no accounts, no analytics and no Android cloud auto-backup. The only time it uses the internet is to fetch calendar links that you add yourself.",
+                "Privacy: All your data stays on this phone and in your own calendar and booking sources. The app has no servers, no accounts, no analytics and no Android cloud auto-backup. Internet is used only to fetch calendar links you add yourself and, when you tap Check for updates or turn on weekly checks, GitHub's public releases API and an update APK from GitHub. No personal data is sent.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

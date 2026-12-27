@@ -24,6 +24,10 @@ import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
 import io.github.madebymaybe.homestaydiary.sync.CreatedCalendar
 import io.github.madebymaybe.homestaydiary.sync.FeedFetchResult
 import io.github.madebymaybe.homestaydiary.sync.OutOfSyncWarning
+import io.github.madebymaybe.homestaydiary.update.AvailableUpdate
+import io.github.madebymaybe.homestaydiary.update.UpdateCheckResult
+import io.github.madebymaybe.homestaydiary.update.UpdateDownloadResult
+import io.github.madebymaybe.homestaydiary.update.UpdateInstallResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -152,6 +156,21 @@ class MainViewModel(
 
     suspend fun setDeviceCalendarSelected(calendarId: Long, selected: Boolean) =
         repo.setDeviceCalendarSelected(calendarId, selected)
+
+    suspend fun setDeviceCalendarMapping(calendarId: Long, unitId: Long?) =
+        repo.setDeviceCalendarMapping(calendarId, unitId)
+
+    // ---- updates ----
+
+    suspend fun checkForUpdatesNow(): UpdateCheckResult = repo.checkForUpdatesNow()
+
+    fun setAutoUpdateCheck(enabled: Boolean) = repo.setAutoUpdateCheck(enabled)
+
+    fun availableUpdate(): AvailableUpdate? = repo.availableUpdate()
+
+    suspend fun downloadUpdate(apkUrl: String): UpdateDownloadResult = repo.downloadUpdate(apkUrl)
+
+    fun installUpdate(download: UpdateDownloadResult.Ready): UpdateInstallResult = repo.installUpdate(download)
 
     // ---- sync ----
     suspend fun syncEverything(): SyncOutcome = repo.syncEverything(forceFeeds = true)

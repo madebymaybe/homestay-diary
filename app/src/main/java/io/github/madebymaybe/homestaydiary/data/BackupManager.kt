@@ -145,11 +145,12 @@ object BackupManager {
                 if (rawName.length > MAX_ROOM_NAME) {
                     throw IllegalArgumentException("A room name in the backup is too long (maximum $MAX_ROOM_NAME characters).")
                 }
-                val color = if (obj.has("colorArgb") && !obj.isNull("colorArgb")) {
+                val rawColor = if (obj.has("colorArgb") && !obj.isNull("colorArgb")) {
                     obj.getInt("colorArgb")
                 } else {
                     RoomPalette.colorForIndex(i)
                 }
+                val color = RoomPalette.normalizeColor(rawColor)
                 if (color !in RoomPalette.colors) {
                     throw IllegalArgumentException("A room in the backup has a colour that Homestay Diary does not support.")
                 }

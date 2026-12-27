@@ -4,12 +4,14 @@ import androidx.room.withTransaction
 import io.github.madebymaybe.homestaydiary.data.AppDatabase
 import io.github.madebymaybe.homestaydiary.data.ExternalBlockEntity
 import io.github.madebymaybe.homestaydiary.data.IcalFeedEntity
+import io.github.madebymaybe.homestaydiary.data.UnitEntity
 
 /**
  * Storage operations for [ExternalSourceManager]: iCal feed blocks and read-only device calendar
  * mirrors. An interface so feed validation / empty-streak behavior can be unit-tested with a fake.
  */
 interface ExternalSourceStore {
+    suspend fun getUnit(unitId: Long): UnitEntity?
     suspend fun getFeed(feedId: Long): IcalFeedEntity?
     suspend fun getAllFeeds(): List<IcalFeedEntity>
     suspend fun getEnabledFeeds(): List<IcalFeedEntity>
@@ -46,8 +48,11 @@ interface ExternalSourceStore {
 
 class RoomExternalSourceStore(db: AppDatabase) : ExternalSourceStore {
     private val database = db
+    private val unitDao = db.unitDao()
     private val feedDao = db.icalFeedDao()
     private val blockDao = db.externalBlockDao()
+
+    override suspend fun getUnit(unitId: Long): UnitEntity? = unitDao.getById(unitId)
 
     override suspend fun getFeed(feedId: Long): IcalFeedEntity? = feedDao.getById(feedId)
 

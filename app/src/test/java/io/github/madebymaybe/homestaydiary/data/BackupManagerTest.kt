@@ -219,6 +219,21 @@ class BackupManagerTest {
     }
 
     @Test
+    fun legacyDeepOrangeFromV040BackupImportsAsNewDeepOrange() {
+        val legacy = 0xFFD84315.toInt()
+        val current = 0xFFBF360C.toInt()
+        assertTrue(legacy !in RoomPalette.colors)
+        assertTrue(current in RoomPalette.colors)
+        assertEquals(current, RoomPalette.LEGACY_COLOR_MAP[legacy])
+        val json = mutate { it.getJSONArray("units").getJSONObject(0).put("colorArgb", legacy) }
+
+        val parsed = BackupManager.parseBackup(json)
+
+        assertEquals(current, parsed.units[0].colorArgb)
+        assertEquals(RoomPalette.colors[3], parsed.units[1].colorArgb)
+    }
+
+    @Test
     fun rejectsRoomColourOutsidePalette() {
         expectRejected(
             mutate { it.getJSONArray("units").getJSONObject(0).put("colorArgb", 0x00123456) },

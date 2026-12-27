@@ -19,6 +19,10 @@ import io.github.madebymaybe.homestaydiary.sync.HomestaySyncWorker
 import io.github.madebymaybe.homestaydiary.sync.RoomBackupRestoreStore
 import io.github.madebymaybe.homestaydiary.sync.RoomCalendarSyncStore
 import io.github.madebymaybe.homestaydiary.sync.RoomExternalSourceStore
+import io.github.madebymaybe.homestaydiary.update.HttpUpdateFetcher
+import io.github.madebymaybe.homestaydiary.update.UpdateCheckWorker
+import io.github.madebymaybe.homestaydiary.update.UpdateFetcher
+import io.github.madebymaybe.homestaydiary.update.UpdateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,13 +46,16 @@ class AppContainer(context: Context) {
         deviceReader = deviceReader
     )
     val backupRestore = BackupRestoreManager(RoomBackupRestoreStore(database), gateway, settingsStore)
+    val updateFetcher: UpdateFetcher = HttpUpdateFetcher()
+    val updateManager = UpdateManager(appContext, settingsStore, updateFetcher)
     val repository = HomestayRepository(
         db = database,
         settingsStore = settingsStore,
         calendarSync = calendarSync,
         externalSources = externalSources,
         gateway = gateway,
-        backupRestore = backupRestore
+        backupRestore = backupRestore,
+        updateManager = updateManager
     )
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val startupSyncStarted = AtomicBoolean(false)
@@ -89,5 +96,9 @@ class HomestayDiaryApp : Application() {
         super.onCreate()
         container = AppContainer(this)
         container.schedulePeriodicSync()
+        container.updateManager.pruneStaleAvailableUpdate()
+        if (container.settingsStore.current.updateAutoCheck) {
+            UpdateCheckWorker.schedule(this)
+        }
     }
 }

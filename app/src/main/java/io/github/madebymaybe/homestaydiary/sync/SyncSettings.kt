@@ -76,6 +76,9 @@ interface SyncSettingsProvider {
     fun deviceSourceCalendarIds(): Set<Long>
     fun setDeviceSourceCalendarIds(ids: Set<Long>)
 
+    /** Room a mirrored device calendar blocks (null = Whole Villa, the default). */
+    fun deviceCalendarUnitId(calendarId: Long): Long?
+
     /** Privacy mode last used for a calendar id (kept even after its slot is disconnected). */
     fun rememberedShareOnlyDates(calendarId: Long): Boolean?
     fun rememberShareOnlyDates(calendarId: Long, shareOnlyDates: Boolean)

@@ -61,11 +61,20 @@ object RoomPalette {
         0xFF6A1B9A.toInt(), // purple
         0xFFAD1457.toInt(), // pink
         0xFFC62828.toInt(), // red
-        0xFFD84315.toInt(), // deep orange
+        0xFFBF360C.toInt(), // deep orange 900 (AA contrast with white text)
         0xFF6D4C41.toInt(), // brown
         0xFF2E7D32.toInt(), // green
         0xFF00838F.toInt()  // cyan
     )
+
+    /** Old palette values shipped in earlier versions, mapped to the current accessible colour. */
+    val LEGACY_COLOR_MAP: Map<Int, Int> = mapOf(
+        0xFFD84315.toInt() to 0xFFBF360C.toInt() // old deep orange 600 (4.44:1) -> deep orange 900
+    )
+
+    fun normalizeColor(argb: Int): Int = LEGACY_COLOR_MAP[argb] ?: argb
+
+    fun isSupportedColor(argb: Int): Boolean = argb in colors || argb in LEGACY_COLOR_MAP
 
     fun colorForIndex(index: Int): Int = colors[((index % colors.size) + colors.size) % colors.size]
 }

@@ -2,6 +2,7 @@
 
 import io.github.madebymaybe.homestaydiary.data.ExternalBlockEntity
 import io.github.madebymaybe.homestaydiary.data.IcalFeedEntity
+import io.github.madebymaybe.homestaydiary.data.UnitEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -358,5 +359,83 @@ class ExternalSourceManagerTest {
         assertEquals(1, store.feedBlocks.getValue(1).size)
 
         assertNull(mgr.setFeedEnabled(99, true))
+    }
+
+    @Test
+    fun mirroredDeviceCalendarsUseTheirPerCalendarRoomMapping() = runBlocking {
+        val store = InMemorySourceStore()
+            .seedUnit(UnitEntity(id = 1, name = "Room 1", colorArgb = 0, isActive = true))
+            .seedUnit(UnitEntity(id = 2, name = "Room 2", colorArgb = 0, isActive = true))
+        val settings = FakeSyncSettings().apply {
+            deviceIds = setOf(1L, 2L)
+            mapDeviceCalendar(1L, 2L) // calendar 1 blocks Room 2
+            // calendar 2 has no mapping -> Whole Villa
+        }
+        val reader = FakeDeviceCalendarReader()
+        reader.calendars[1] = DeviceCalendarEvents(
+            calendarId = 1,
+            calendarName = "go-mmt calendar",
+            events = listOf(DeviceCalendarEvent("10:${day(12, 28)}", 10, "A", day(12, 28), day(12, 29)))
+        )
+        reader.calendars[2] = DeviceCalendarEvents(
+            calendarId = 2,
+            calendarName = "Other calendar",
+            events = listOf(DeviceCalendarEvent("20:${day(12, 29)}", 20, "B", day(12, 29), day(12, 30)))
+        )
+        val mgr = manager(store, FakeIcalFetcher(), settings, reader)
+
+        mgr.syncDeviceCalendars()
+
+        assertEquals(listOf(2L), store.deviceBlocks.getValue("calendar:1").map { it.unitId })
+        assertEquals(listOf<Long?>(null), store.deviceBlocks.getValue("calendar:2").map { it.unitId })
+        assertEquals("go-mmt calendar", store.deviceBlocks.getValue("calendar:1").single().sourceLabel)
+
+        // Changing the mapping re-mirrors the same calendar into the new room.
+        settings.mapDeviceCalendar(1L, 1L)
+        settings.mapDeviceCalendar(2L, null)
+        mgr.syncDeviceCalendars()
+        assertEquals(listOf(1L), store.deviceBlocks.getValue("calendar:1").map { it.unitId })
+        assertEquals(listOf<Long?>(null), store.deviceBlocks.getValue("calendar:2").map { it.unitId })
+    }
+
+    @Test
+    fun mirrorMappingIsIgnoredForUntickedCalendarsAndFallsBackForDeletedOrInactiveRooms() = runBlocking {
+        val store = InMemorySourceStore()
+            .seedUnit(UnitEntity(id = 1, name = "Room 1", colorArgb = 0, isActive = true))
+            .seedUnit(UnitEntity(id = 2, name = "Room 2", colorArgb = 0, isActive = false))
+            .seedUnit(UnitEntity(id = 3, name = "Room 3", colorArgb = 0, isActive = true))
+        val settings = FakeSyncSettings().apply {
+            // Calendar 1 is ticked and mapped to an inactive room -> Whole Villa fallback.
+            // Calendar 2 is NOT ticked; its mapping to Room 1 must be ignored because it isn't mirrored.
+            deviceIds = setOf(1L)
+            mapDeviceCalendar(1L, 2L)
+            mapDeviceCalendar(2L, 1L)
+            // Calendar 3 is ticked and mapped to a room that does not exist -> Whole Villa fallback.
+            deviceIds = setOf(1L, 3L)
+            mapDeviceCalendar(3L, 999L)
+        }
+        val reader = FakeDeviceCalendarReader()
+        reader.calendars[1] = DeviceCalendarEvents(
+            calendarId = 1, calendarName = "Inactive mapping",
+            events = listOf(DeviceCalendarEvent("a", 1, "A", day(12, 28), day(12, 29)))
+        )
+        reader.calendars[2] = DeviceCalendarEvents(
+            calendarId = 2, calendarName = "Unticked",
+            events = listOf(DeviceCalendarEvent("b", 2, "B", day(12, 28), day(12, 29)))
+        )
+        reader.calendars[3] = DeviceCalendarEvents(
+            calendarId = 3, calendarName = "Deleted mapping",
+            events = listOf(DeviceCalendarEvent("c", 3, "C", day(12, 28), day(12, 29)))
+        )
+        val mgr = manager(store, FakeIcalFetcher(), settings, reader)
+
+        mgr.syncDeviceCalendars()
+
+        assertEquals(setOf("calendar:1", "calendar:3"), store.deviceBlocks.keys)
+        assertEquals(listOf<Long?>(null), store.deviceBlocks.getValue("calendar:1").map { it.unitId })
+        assertEquals(listOf<Long?>(null), store.deviceBlocks.getValue("calendar:3").map { it.unitId })
+        assertNull("Unticked calendar's mapping/events are ignored", store.deviceBlocks["calendar:2"])
+        assertNull("Fake settings hide mappings for unticked calendars", settings.deviceCalendarUnitId(2L))
+        assertEquals(2L, settings.deviceCalendarUnitId(1L))
     }
 }

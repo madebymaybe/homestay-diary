@@ -6,6 +6,11 @@ import io.github.madebymaybe.homestaydiary.domain.RoomPalette
 import io.github.madebymaybe.homestaydiary.domain.StayMath
 import io.github.madebymaybe.homestaydiary.domain.TestHoldPlanner
 import io.github.madebymaybe.homestaydiary.domain.TestHoldResult
+import io.github.madebymaybe.homestaydiary.update.AvailableUpdate
+import io.github.madebymaybe.homestaydiary.update.UpdateCheckResult
+import io.github.madebymaybe.homestaydiary.update.UpdateDownloadResult
+import io.github.madebymaybe.homestaydiary.update.UpdateInstallResult
+import io.github.madebymaybe.homestaydiary.update.UpdateManager
 import java.time.Instant
 import java.time.ZoneId
 import io.github.madebymaybe.homestaydiary.sync.BackupRestoreManager
@@ -50,6 +55,7 @@ class HomestayRepository(
     private val externalSources: ExternalSourceManager,
     val gateway: CalendarGateway,
     private val backupRestore: BackupRestoreManager,
+    private val updateManager: UpdateManager? = null,
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
     private val unitDao = db.unitDao()
@@ -81,6 +87,10 @@ class HomestayRepository(
                         )
                     )
                 }
+            }
+            // Idempotent palette migration for rooms saved by older versions (e.g. old deep orange).
+            for ((oldColor, newColor) in RoomPalette.LEGACY_COLOR_MAP) {
+                unitDao.replaceColor(oldColor, newColor)
             }
         }
         calendarSync.ensureLegacyMigration()
@@ -194,7 +204,9 @@ class HomestayRepository(
         val ok = calendarSync.runExclusive {
             val existing = unitDao.getById(unitId) ?: return@runExclusive false
             val nameChanged = cleanName != existing.name
-            unitDao.update(existing.copy(name = cleanName, colorArgb = colorArgb))
+            val safeColor = RoomPalette.normalizeColor(colorArgb).takeIf { it in RoomPalette.colors }
+                ?: existing.colorArgb
+            unitDao.update(existing.copy(name = cleanName, colorArgb = safeColor))
             if (nameChanged) {
                 // Calendar event titles contain the room name, so queue that room's bookings for a re-push.
                 idsToPush = bookingDao.getActiveIdsForUnit(unitId)
@@ -223,6 +235,9 @@ class HomestayRepository(
                 feedDao.countForUnit(unitId) > 0 -> false
                 blockDao.countForUnit(unitId) > 0 -> false
                 settingsStore.calendarSlots().any { it.kind == CalendarSlotKind.ROOM && it.unitId == unitId } -> false
+                settingsStore.current.let { s ->
+                    s.deviceSourceCalendarIds.any { s.deviceCalendarMappings[it] == unitId }
+                } -> false
                 else -> {
                     unitDao.deleteById(unitId)
                     true
@@ -405,6 +420,35 @@ class HomestayRepository(
         settingsStore.setDeviceSourceCalendarIds(next)
         externalSources.syncDeviceCalendars()
     }
+
+    /**
+     * Sets which room a mirrored device calendar blocks (null = Whole Villa) and re-mirrors it so
+     * the blocks immediately move to the right column.
+     */
+    suspend fun setDeviceCalendarMapping(calendarId: Long, unitId: Long?) {
+        settingsStore.setDeviceCalendarMapping(calendarId, unitId)
+        externalSources.syncDeviceCalendars()
+    }
+
+    // ------------------------------------------------------------------- updates
+
+    suspend fun checkForUpdatesNow(): UpdateCheckResult =
+        updateManager?.checkNow()
+            ?: UpdateCheckResult.Error("Couldn't check for updates. Check your internet connection and try again.")
+
+    fun setAutoUpdateCheck(enabled: Boolean) {
+        updateManager?.setAutoCheck(enabled) ?: settingsStore.setUpdateAutoCheck(enabled)
+    }
+
+    fun availableUpdate(): AvailableUpdate? = updateManager?.availableUpdate()
+
+    suspend fun downloadUpdate(apkUrl: String): UpdateDownloadResult =
+        updateManager?.downloadUpdate(apkUrl)
+            ?: UpdateDownloadResult.Failed("Couldn't download the update. Check your internet connection and try again.")
+
+    fun installUpdate(download: UpdateDownloadResult.Ready): UpdateInstallResult =
+        updateManager?.installUpdate(download)
+            ?: UpdateInstallResult.Error("Couldn't open the installer. Use the release page.")
 
     // --------------------------------------------------------------------- sync
 

@@ -23,7 +23,7 @@ class GoMmtWizardTest {
     @Test
     fun addFeedPrefillSuggestsGoMmtLabelForRoomAndWholeVillaForGeneric() {
         val roomPrefill = GoMmtWizard.addFeedPrefillForRoom("  Room 1  ", 7L)
-        assertEquals("go-mmt \u2014 Room 1", roomPrefill.label)
+        assertEquals("go-mmt - Room 1", roomPrefill.label)
         assertEquals(7L, roomPrefill.unitId)
 
         val generic = GoMmtWizard.addFeedPrefillForWholeVilla()
@@ -92,9 +92,65 @@ class GoMmtWizardTest {
         val state = GoMmtWizard.stateFor(1L, listOf(room1), feeds, emptySet())
         assertEquals(listOf("go-mmt", "Airbnb (Whole Villa)"), state.inboundLabels)
         assertEquals(2, state.inboundLinkCount)
+        assertEquals(2, state.inboundFeedCount)
+        assertEquals(0, state.inboundMirrorCount)
+        assertFalse("Feeds only is not both routes", state.bothRoutes)
         assertEquals(
             "Booking website links reaching this room (2): go-mmt, Airbnb (Whole Villa)",
             "Booking website links reaching this room (${state.inboundLinkCount}): ${state.inboundLabels.joinToString(", ")}"
+        )
+    }
+
+    @Test
+    fun mirrorRouteCountsAsInboundAndBothRoutesIsFlagged() {
+        val mirrors = listOf(
+            MirroredCalendar(1, "go-mmt calendar", 1L),
+            MirroredCalendar(2, "Airbnb calendar", null),
+            MirroredCalendar(3, "Room 2 calendar", 2L),
+            MirroredCalendar(4, "   ", 1L)
+        )
+        // Mirrors only: inbound and step 4 done, bothRoutes false.
+        val mirrorOnly = GoMmtWizard.stateFor(
+            unitId = 1L,
+            slots = listOf(room1),
+            feeds = emptyList(),
+            progress = emptySet(),
+            mirroredCalendars = mirrors
+        )
+        assertTrue(mirrorOnly.inbound)
+        assertTrue(mirrorOnly.step4Done)
+        assertEquals(0, mirrorOnly.inboundFeedCount)
+        assertEquals(3, mirrorOnly.inboundMirrorCount) // calendar 1, Whole Villa 2, blank-name calendar 4
+        assertEquals(
+            listOf(
+                "go-mmt calendar (mirrored calendar)",
+                "Airbnb calendar (mirrored calendar) (Whole Villa)",
+                "Mirrored calendar (mirrored calendar)"
+            ),
+            mirrorOnly.inboundMirrorLabels
+        )
+        assertFalse(mirrorOnly.bothRoutes)
+
+        // Feed + mirror: both routes active and flagged.
+        val both = GoMmtWizard.stateFor(
+            unitId = 1L,
+            slots = listOf(room1),
+            feeds = listOf(feed(1, 1L)),
+            progress = emptySet(),
+            mirroredCalendars = mirrors
+        )
+        assertTrue(both.bothRoutes)
+        assertEquals(1, both.inboundFeedCount)
+        assertEquals(3, both.inboundMirrorCount)
+        assertEquals(4, both.inboundLinkCount)
+        assertEquals(
+            listOf(
+                "feed-1",
+                "go-mmt calendar (mirrored calendar)",
+                "Airbnb calendar (mirrored calendar) (Whole Villa)",
+                "Mirrored calendar (mirrored calendar)"
+            ),
+            both.inboundLabels
         )
     }
 

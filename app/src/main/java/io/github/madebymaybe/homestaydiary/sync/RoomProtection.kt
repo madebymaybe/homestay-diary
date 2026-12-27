@@ -2,47 +2,53 @@ package io.github.madebymaybe.homestaydiary.sync
 
 import io.github.madebymaybe.homestaydiary.data.IcalFeedEntity
 
+/** A ticked read-only mirrored device calendar with the room it blocks (null = Whole Villa). */
+data class MirroredCalendar(
+    val id: Long,
+    val displayName: String,
+    val unitId: Long?
+)
+
 /**
  * Plain-language two-way protection status for one room:
- * - outbound: the room's own calendar slot is connected, so direct bookings reach the calendar
- *   that go-mmt imports;
- * - inbound: at least one enabled booking-website (iCal) feed is mapped to this room or to the
- *   Whole Villa (a whole-villa link covers every room).
+ * - outbound (sending): the room's own calendar slot is connected, so direct bookings reach the
+ *   calendar that go-mmt imports;
+ * - inbound (receiving): enabled booking-website (iCal) feeds mapped to this room or Whole Villa,
+ *   plus ticked mirrored device calendars mapped to this room or Whole Villa.
  */
 data class RoomProtectionStatus(
     val unitId: Long = 0L,
     val outboundCalendarConnected: Boolean = false,
-    val inboundEnabledLinks: Int = 0
+    val inboundFeedCount: Int = 0,
+    val inboundMirrorCount: Int = 0,
+    val inboundFeedLabels: List<String> = emptyList(),
+    val inboundMirrorLabels: List<String> = emptyList()
 ) {
     val outbound: Boolean get() = outboundCalendarConnected
-    val inbound: Boolean get() = inboundEnabledLinks > 0
+    val inboundCount: Int get() = inboundFeedCount + inboundMirrorCount
+    val inbound: Boolean get() = inboundCount > 0
+    val inboundEnabledLinks: Int get() = inboundFeedCount
+    val bothRoutes: Boolean get() = inboundFeedCount > 0 && inboundMirrorCount > 0
+    val inboundLabels: List<String> get() = inboundFeedLabels + inboundMirrorLabels
 
-    val outboundLine: String
-        get() = if (outboundCalendarConnected) {
-            "Sending to go-mmt: Yes \u2014 calendar connected"
-        } else {
-            "Sending to go-mmt: Not yet \u2014 connect this room's calendar"
-        }
-
-    val inboundLine: String
-        get() = if (inboundEnabledLinks > 0) {
-            val links = if (inboundEnabledLinks == 1) "link" else "links"
-            "Receiving from go-mmt: Yes \u2014 $inboundEnabledLinks enabled $links"
-        } else {
-            "Receiving from go-mmt: Not yet \u2014 add this room's go-mmt link"
+    val summaryLine: String
+        get() = when {
+            outboundCalendarConnected && inbound -> "go-mmt sync: sending and receiving."
+            outboundCalendarConnected -> "go-mmt sync: sending only. Receiving is not set up yet."
+            inbound -> "go-mmt sync: receiving only. Sending is not set up yet."
+            else -> "go-mmt sync: not set up yet."
         }
 
     /** Guidance shown when at least one direction is still missing; null when both are wired. */
     val guidance: String?
         get() = when {
-            outbound && !inbound ->
-                "go-mmt can see your direct bookings, but go-mmt's own bookings won't appear here. " +
-                    "Add this room's go-mmt export link under Booking website links."
-            !outbound && inbound ->
-                "go-mmt's bookings appear here, but your direct bookings aren't sent to go-mmt. " +
-                    "Connect this room's calendar."
-            !outbound && !inbound ->
-                "Not connected either way yet. Use 'Set up go-mmt' to do it step by step."
+            outboundCalendarConnected && !inbound ->
+                "Add this room's go-mmt link under Booking website links, or tick the Google calendar " +
+                    "where you pasted it under Mirror another calendar and map it to this room."
+            !outboundCalendarConnected && inbound ->
+                "Connect this room's calendar so your direct bookings are sent to go-mmt."
+            !outboundCalendarConnected && !inbound ->
+                "Use Set up go-mmt to do it step by step."
             else -> null
         }
 }
@@ -60,18 +66,39 @@ object RoomProtection {
             if (feed.unitId == null) "$label (Whole Villa)" else label
         }
 
-    private fun enabledFeedsForRoom(unitId: Long, feeds: List<IcalFeedEntity>): List<IcalFeedEntity> =
-        feeds.filter { feed -> feed.enabled && (feed.unitId == null || feed.unitId == unitId) }
+    /** Ticketed mirrored calendars reaching a room, with their labels (Whole Villa sources marked). */
+    fun mirroredLabelsForRoom(unitId: Long, mirroredCalendars: List<MirroredCalendar>): List<String> =
+        mirroredCalendars
+            .filter { it.unitId == null || it.unitId == unitId }
+            .map { calendar ->
+                val name = calendar.displayName.trim().ifEmpty { "Mirrored calendar" }
+                if (calendar.unitId == null) {
+                    "$name (mirrored calendar) (Whole Villa)"
+                } else {
+                    "$name (mirrored calendar)"
+                }
+            }
 
     fun statusForRoom(
         unitId: Long,
         slots: List<CalendarSlot>,
-        feeds: List<IcalFeedEntity>
-    ): RoomProtectionStatus = RoomProtectionStatus(
-        unitId = unitId,
-        outboundCalendarConnected = slots.any {
-            it.kind == CalendarSlotKind.ROOM && it.unitId == unitId && it.isConnected
-        },
-        inboundEnabledLinks = enabledFeedCountForRoom(unitId, feeds)
-    )
+        feeds: List<IcalFeedEntity>,
+        mirroredCalendars: List<MirroredCalendar> = emptyList()
+    ): RoomProtectionStatus {
+        val feedLabels = enabledFeedLabelsForRoom(unitId, feeds)
+        val mirrorLabels = mirroredLabelsForRoom(unitId, mirroredCalendars)
+        return RoomProtectionStatus(
+            unitId = unitId,
+            outboundCalendarConnected = slots.any {
+                it.kind == CalendarSlotKind.ROOM && it.unitId == unitId && it.isConnected
+            },
+            inboundFeedCount = feedLabels.size,
+            inboundMirrorCount = mirrorLabels.size,
+            inboundFeedLabels = feedLabels,
+            inboundMirrorLabels = mirrorLabels
+        )
+    }
+
+    private fun enabledFeedsForRoom(unitId: Long, feeds: List<IcalFeedEntity>): List<IcalFeedEntity> =
+        feeds.filter { feed -> feed.enabled && (feed.unitId == null || feed.unitId == unitId) }
 }

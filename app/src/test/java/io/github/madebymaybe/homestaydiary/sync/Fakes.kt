@@ -22,6 +22,12 @@ class FakeSyncSettings(
     var deviceIds: Set<Long> = emptySet()
     var property: String = property
     val calendarPrivacyDefaults = LinkedHashMap<Long, Boolean>()
+    val deviceMappings = LinkedHashMap<Long, Long?>()
+
+    /** Sets the room mapping for a mirrored device calendar (null = Whole Villa). */
+    fun mapDeviceCalendar(calendarId: Long, unitId: Long?) {
+        deviceMappings[calendarId] = unitId
+    }
 
     private fun connectedIds(): Set<Long> = slots.filter { it.isConnected }.map { it.calendarId }.toSet()
 
@@ -65,6 +71,9 @@ class FakeSyncSettings(
     override fun setDeviceSourceCalendarIds(ids: Set<Long>) {
         deviceIds = ids - connectedIds()
     }
+
+    override fun deviceCalendarUnitId(calendarId: Long): Long? =
+        if (calendarId in deviceSourceCalendarIds()) deviceMappings[calendarId] else null
 
     override fun propertyName(): String = property
     override fun setPropertyName(name: String) {
@@ -373,9 +382,17 @@ class FakeDeviceCalendarReader : DeviceCalendarReader {
 }
 
 class InMemorySourceStore : ExternalSourceStore {
+    val units = LinkedHashMap<Long, UnitEntity>()
     val feeds = LinkedHashMap<Long, IcalFeedEntity>()
     val feedBlocks = LinkedHashMap<Long, MutableList<ExternalBlockEntity>>()
     val deviceBlocks = LinkedHashMap<String, MutableList<ExternalBlockEntity>>()
+
+    fun seedUnit(unit: UnitEntity): InMemorySourceStore {
+        units[unit.id] = unit
+        return this
+    }
+
+    override suspend fun getUnit(unitId: Long): UnitEntity? = units[unitId]
 
     fun seedFeed(feed: IcalFeedEntity): InMemorySourceStore {
         feeds[feed.id] = feed

@@ -264,7 +264,7 @@ class ExternalSourceManager(
         return ok to failed
     }
 
-    /** Mirrors expanded instances from the selected device calendars as Whole Villa external blocks. */
+    /** Mirrors expanded instances from the selected device calendars as external blocks (per-calendar room mapping, default Whole Villa). */
     suspend fun syncDeviceCalendars() = mutex.withLock {
         // A calendar connected to any slot must never be mirrored as a read-only Whole Villa source.
         val connectedCalendarIds = settings.calendarSlots()
@@ -287,13 +287,19 @@ class ExternalSourceManager(
             }
             val sourceKey = sourceKeyFor(calendarId)
             sourceKeys.add(sourceKey)
+            val rawMappedUnitId = settings.deviceCalendarUnitId(calendarId)
+            // A mapping to a deleted or inactive room cannot be shown anywhere: fall back to Whole Villa.
+            val mappedUnitId = rawMappedUnitId?.takeIf { unitId ->
+                val unit = store.getUnit(unitId)
+                unit != null && unit.isActive
+            }
             val blocks = data.events
                 .filter { it.endEpochDay >= cutoff }
                 .map { event ->
                     ExternalBlockEntity(
                         feedId = null,
                         sourceLabel = data.calendarName,
-                        unitId = null,
+                        unitId = mappedUnitId,
                         startEpochDay = event.startEpochDay,
                         endEpochDay = event.endEpochDay,
                         uid = event.eventKey,

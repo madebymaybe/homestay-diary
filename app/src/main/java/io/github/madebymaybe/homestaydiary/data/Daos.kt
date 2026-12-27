@@ -33,6 +33,10 @@ interface UnitDao {
     @Update
     suspend fun update(unit: UnitEntity)
 
+    /** One-time/idempotent palette migration: replaces a legacy colour value with its current one. */
+    @Query("UPDATE units SET colorArgb = :newColor WHERE colorArgb = :oldColor")
+    suspend fun replaceColor(oldColor: Int, newColor: Int): Int
+
     @Query("DELETE FROM units WHERE id = :id")
     suspend fun deleteById(id: Long)
 
