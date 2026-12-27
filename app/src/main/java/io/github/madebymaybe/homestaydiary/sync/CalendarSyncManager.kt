@@ -132,7 +132,11 @@ class CalendarSyncManager(
      * A calendar already connected to another slot is rejected instead of silently reassigning it.
      */
     suspend fun connectSlot(slot: CalendarSlot): SlotConnectionResult = mutex.withLock {
-        val conflict = CalendarSlotLogic.findCalendarConflict(settings.calendarSlots(), slot)
+        // Reconnecting a calendar that used "Share only dates" before keeps that privacy mode even
+        // when the caller passes a fresh default slot (for example after Disconnect).
+        val remembered = if (slot.isConnected) settings.rememberedShareOnlyDates(slot.calendarId) else null
+        val effectiveSlot = if (remembered != null) slot.copy(shareOnlyDates = remembered) else slot
+        val conflict = CalendarSlotLogic.findCalendarConflict(settings.calendarSlots(), effectiveSlot)
         if (conflict != null) {
             val where = if (conflict.kind == CalendarSlotKind.SHARED) {
                 "the shared calendar"
@@ -145,7 +149,10 @@ class CalendarSyncManager(
             )
         }
         _outOfSync.value = null
-        settings.saveCalendarSlot(slot)
+        settings.saveCalendarSlot(effectiveSlot)
+        if (effectiveSlot.isConnected) {
+            settings.rememberShareOnlyDates(effectiveSlot.calendarId, effectiveSlot.shareOnlyDates)
+        }
         SlotConnectionResult(ok = true)
     }
 
@@ -158,6 +165,47 @@ class CalendarSyncManager(
     suspend fun removeSlot(slotKey: String) = mutex.withLock {
         _outOfSync.value = null
         settings.removeCalendarSlot(slotKey)
+    }
+
+    /**
+     * Turns the "Share only dates" privacy mode of a connected slot on or off. Every link of the
+     * slot is marked stale (syncedSignature = null) so the next push rewrites its events in the new
+     * content mode; other slots are untouched. Returns false when the slot is not connected.
+     */
+    suspend fun setSlotPrivacy(slotKey: String, enabled: Boolean): Boolean = mutex.withLock {
+        val slot = settings.calendarSlots().firstOrNull { it.slotKey == slotKey } ?: return@withLock false
+        if (!slot.isConnected) return@withLock false
+        if (slot.shareOnlyDates != enabled) {
+            settings.saveCalendarSlot(slot.copy(shareOnlyDates = enabled))
+            settings.rememberShareOnlyDates(slot.calendarId, enabled)
+            store.clearSignaturesForSlot(slotKey)
+        }
+        true
+    }
+
+    /**
+     * Detects a privacy-mode change out-of-band (restored preference, edited slot, crash before a
+     * sync finished) using the persisted [CalendarSlot.syncedShareOnlyDates] marker. When the slot's
+     * current mode differs from what its links were last synced with, its links are marked stale so
+     * the pending push rewrites that calendar in the right content mode.
+     */
+    private suspend fun reconcilePrivacyModesLocked() {
+        for (slot in settings.calendarSlots()) {
+            if (!slot.isConnected) continue
+            val synced = slot.syncedShareOnlyDates ?: continue
+            if (synced != slot.shareOnlyDates) {
+                store.clearSignaturesForSlot(slot.slotKey)
+            }
+        }
+    }
+
+    /** Records that a valid slot's links have been reconciled/pushed for its current privacy mode. */
+    private fun markSlotsSynced(slots: Collection<CalendarSlot>) {
+        for (slot in slots) {
+            if (slot.syncedShareOnlyDates != slot.shareOnlyDates) {
+                settings.markSlotShareOnlyDatesSynced(slot.slotKey, slot.shareOnlyDates)
+            }
+        }
     }
 
     /** Runs [block] while no push, pull or other guarded mutation is in progress (used by backup restore). */
@@ -240,6 +288,7 @@ class CalendarSyncManager(
     /** Called after a booking is saved in the DB. Pushes that booking to its valid target slots. */
     suspend fun pushBooking(bookingId: Long): Boolean = mutex.withLock {
         ensureLegacyMigratedLocked()
+        reconcilePrivacyModesLocked()
         val allSlots = settings.calendarSlots()
         val connected = allSlots.filter { it.isConnected }
         if (connected.isEmpty()) return@withLock false
@@ -253,6 +302,7 @@ class CalendarSyncManager(
             invalidKeys = validation.invalidReasons.keys,
             stats = stats
         )
+        if (outcome == PushOutcome.DONE) markSlotsSynced(validation.validSlots)
         outcome == PushOutcome.DONE
     }
 
@@ -271,6 +321,7 @@ class CalendarSyncManager(
     ): CalendarSyncReport = mutex.withLock {
         _outOfSync.value = null
         ensureLegacyMigratedLocked()
+        reconcilePrivacyModesLocked()
         val now = clock()
         val allSlots = settings.calendarSlots()
         val connectedSlots = allSlots.filter { it.isConnected }
@@ -332,6 +383,10 @@ class CalendarSyncManager(
         if (validSlots.isNotEmpty() && (stats.updated > 0 || stats.imported > 0 || stats.cancelled > 0)) {
             pushPhase(allSlots, connectedSlots, validKeys, invalidKeys, stats)
         }
+
+        // Valid slots have now been reconciled with their current privacy mode (all stale links
+        // were either rewritten in phase 1/3 or are still pending because the push failed).
+        markSlotsSynced(validSlots)
 
         stats.prunedMarkers += store.pruneTombstoneMarkersWithoutEvents()
 
@@ -549,7 +604,13 @@ class CalendarSyncManager(
                 } else {
                     gateway.findEventByBookingId(slot.calendarId, bookingId)?.eventId
                 }
-                val ref = gateway.upsertEvent(slot.calendarId, booking, unitName, existingEventId)
+                val ref = gateway.upsertEvent(
+                    calendarId = slot.calendarId,
+                    booking = booking,
+                    unitName = unitName,
+                    existingEventId = existingEventId,
+                    shareOnlyDates = slot.shareOnlyDates
+                )
                 if (ref == null) {
                     failed = true
                     continue
@@ -750,8 +811,16 @@ class CalendarSyncManager(
                 if (existing.dirty) continue
 
                 val title = BookingSync.parseTitle(event.title, activeUnitNames, event.status)
+                // The placeholder "Booked" is never a real guest name when the event is privacy
+                // formatted (minimal footer, no human lines) — on ANY slot, even a non-privacy one
+                // (for example a stale copy after a failed privacy-off push, a copied event, or a
+                // public calendar reconnected elsewhere). The privacy-slot guard also keeps the old
+                // behaviour for a privacy calendar; a real name typed there is still accepted.
+                val placeholderGuest = BookingSync.isPrivacyPlaceholder(title.guestName, parsed) ||
+                    (slot.shareOnlyDates && title.guestName.equals(BookingSync.PRIVACY_GUEST, ignoreCase = true))
+                val guestName = if (placeholderGuest) existing.guestName else title.guestName
                 val snapshot = SyncSnapshot(
-                    guestName = title.guestName,
+                    guestName = guestName,
                     unitId = existing.unitId,
                     checkInEpochDay = start,
                     checkOutEpochDay = end,
@@ -771,9 +840,14 @@ class CalendarSyncManager(
 
                 if (eventSignature == currentSignature) {
                     // Equal: only make sure this slot has a link row with the current event id/uid.
-                    if (link == null || link.calendarId != slot.calendarId || link.eventId != eventId ||
+                    // If the event's content mode does not match this slot (a minimal privacy event
+                    // in a non-privacy slot or a full event in a privacy slot), do not mark a stale
+                    // link as current: the next pending push rewrites that calendar in the right mode.
+                    val isPlaceholder = BookingSync.isPrivacyPlaceholder(title.guestName, parsed)
+                    val contentModeMatches = if (slot.shareOnlyDates) isPlaceholder else !isPlaceholder
+                    val needsLinkRefresh = link == null || link.calendarId != slot.calendarId || link.eventId != eventId ||
                         link.eventUid != event.uid || link.syncedSignature != eventSignature
-                    ) {
+                    if (contentModeMatches && needsLinkRefresh) {
                         store.upsertBookingEvent(
                             BookingEventEntity(existing.id, slot.slotKey, slot.calendarId, eventId, event.uid, eventSignature)
                         )

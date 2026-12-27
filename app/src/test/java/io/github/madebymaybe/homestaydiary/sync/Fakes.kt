@@ -21,6 +21,7 @@ class FakeSyncSettings(
     var lastRun: Long = 0L
     var deviceIds: Set<Long> = emptySet()
     var property: String = property
+    val calendarPrivacyDefaults = LinkedHashMap<Long, Boolean>()
 
     private fun connectedIds(): Set<Long> = slots.filter { it.isConnected }.map { it.calendarId }.toSet()
 
@@ -30,11 +31,24 @@ class FakeSyncSettings(
         // A calendar can only belong to one slot: never silently reassign it from another slot.
         if (CalendarSlotLogic.findCalendarConflict(slots, slot) != null) return
         slots = slots.filter { it.slotKey != slot.slotKey } + slot
+        if (slot.isConnected) calendarPrivacyDefaults[slot.calendarId] = slot.shareOnlyDates
         deviceIds = deviceIds - connectedIds()
     }
 
     override fun removeCalendarSlot(slotKey: String) {
         slots = slots.filter { it.slotKey != slotKey }
+    }
+
+    override fun rememberedShareOnlyDates(calendarId: Long): Boolean? = calendarPrivacyDefaults[calendarId]
+
+    override fun rememberShareOnlyDates(calendarId: Long, shareOnlyDates: Boolean) {
+        calendarPrivacyDefaults[calendarId] = shareOnlyDates
+    }
+
+    override fun markSlotShareOnlyDatesSynced(slotKey: String, shareOnlyDates: Boolean) {
+        slots = slots.map { slot ->
+            if (slot.slotKey == slotKey) slot.copy(syncedShareOnlyDates = shareOnlyDates) else slot
+        }
     }
 
     override fun lastSyncAt(): Long = lastSync
@@ -143,6 +157,14 @@ class InMemoryCalendarSyncStore : CalendarSyncStore {
         bookingEvents.remove(bookingId to slotKey)
     }
 
+    override suspend fun clearSignaturesForSlot(slotKey: String) {
+        val keys = bookingEvents.keys.filter { it.second == slotKey }
+        for (key in keys) {
+            val link = bookingEvents.getValue(key)
+            bookingEvents[key] = link.copy(syncedSignature = null)
+        }
+    }
+
     override suspend fun clearBookingEventsForSlot(slotKey: String) {
         bookingEvents.keys.removeAll { it.second == slotKey }
     }
@@ -223,6 +245,8 @@ class FakeCalendarGateway : CalendarGateway {
     var deleteSucceeds: Boolean = true
     val failDeleteCalendars = HashSet<Long>()
     val failDeleteEventIds = HashSet<Long>()
+    /** Calendars whose upsertEvent fails (returns null) in the next sync. */
+    val failUpsertCalendars = HashSet<Long>()
 
     val readable = mutableListOf<CalendarInfo>()
     val eventsByCalendar = LinkedHashMap<Long, LinkedHashMap<Long, CalendarEvent>>()
@@ -235,7 +259,13 @@ class FakeCalendarGateway : CalendarGateway {
     var nextEventId: Long = 500L
     var nextCalendarId: Long = 50L
 
-    data class UpsertCall(val calendarId: Long, val bookingId: Long, val guestName: String, val existingEventId: Long?)
+    data class UpsertCall(
+        val calendarId: Long,
+        val bookingId: Long,
+        val guestName: String,
+        val existingEventId: Long?,
+        val shareOnlyDates: Boolean = false
+    )
 
     /** Optional hook called at the start of upsertEvent (used to simulate a concurrent edit during push). */
     var onUpsert: ((calendarId: Long, existing: CalendarEventRef?, booking: BookingEntity) -> Unit)? = null
@@ -291,8 +321,13 @@ class FakeCalendarGateway : CalendarGateway {
         calendarId: Long,
         booking: BookingEntity,
         unitName: String?,
-        existingEventId: Long?
+        existingEventId: Long?,
+        shareOnlyDates: Boolean
     ): CalendarEventRef? {
+        if (calendarId in failUpsertCalendars) {
+            upsertCalls.add(UpsertCall(calendarId, booking.id, booking.guestName, existingEventId, shareOnlyDates))
+            return null
+        }
         val map = eventsByCalendar.getOrPut(calendarId) { LinkedHashMap() }
         val existing = existingEventId?.takeIf { map.containsKey(it) }
         onUpsert?.invoke(calendarId, existing?.let { CalendarEventRef(it, map[it]?.uid) }, booking)
@@ -301,13 +336,21 @@ class FakeCalendarGateway : CalendarGateway {
         map[id] = CalendarEvent(
             eventId = id,
             uid = map[id]?.uid ?: "uid-$id",
-            title = BookingSync.titleFor(snapshot.guestName, snapshot.status, unitName),
-            description = BookingSync.encodeDescription(booking),
+            title = if (shareOnlyDates) {
+                BookingSync.privacyTitleFor(booking, unitName)
+            } else {
+                BookingSync.titleFor(snapshot.guestName, snapshot.status, unitName)
+            },
+            description = if (shareOnlyDates) {
+                BookingSync.encodePrivateDescription(booking)
+            } else {
+                BookingSync.encodeDescription(booking)
+            },
             startEpochDay = snapshot.checkInEpochDay,
             endEpochDay = snapshot.checkOutEpochDay,
             status = snapshot.status
         )
-        upsertCalls.add(UpsertCall(calendarId, booking.id, booking.guestName, existingEventId))
+        upsertCalls.add(UpsertCall(calendarId, booking.id, booking.guestName, existingEventId, shareOnlyDates))
         upsertedBookings.add(booking)
         return CalendarEventRef(id, map[id]?.uid)
     }

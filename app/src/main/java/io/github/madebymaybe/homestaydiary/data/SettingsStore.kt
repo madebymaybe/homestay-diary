@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
 import io.github.madebymaybe.homestaydiary.sync.CalendarSlotKind
 import io.github.madebymaybe.homestaydiary.sync.CalendarSlotLogic
+import io.github.madebymaybe.homestaydiary.sync.GoMmtWizard
 import io.github.madebymaybe.homestaydiary.sync.SyncSettingsProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,7 +20,11 @@ data class AppSettings(
     val lastSyncAt: Long = 0L,
     /** Last time any full sync (calendars + feeds + device calendars) ran, used for startup freshness. */
     val lastSyncRunAt: Long = 0L,
-    val deviceSourceCalendarIds: Set<Long> = emptySet()
+    val deviceSourceCalendarIds: Set<Long> = emptySet(),
+    /** Persisted manual checkmarks from the per-room "Set up go-mmt" wizard (see [GoMmtWizard.key]). */
+    val wizardProgress: Set<String> = emptySet(),
+    /** Last privacy mode used per calendar id, kept even after that calendar's slot is removed. */
+    val calendarPrivacyDefaults: Map<Long, Boolean> = emptyMap()
 ) {
     val connectedSlots: List<CalendarSlot> get() = calendarSlots.filter { it.isConnected }
     val isAnyCalendarConnected: Boolean get() = calendarSlots.any { it.isConnected }
@@ -41,6 +46,8 @@ internal object CalendarSlotPrefsCodec {
                     .put("accountType", slot.accountType)
                     .put("displayName", slot.displayName)
                     .put("ownerAccount", slot.ownerAccount)
+                    .put("shareOnlyDates", slot.shareOnlyDates)
+                    .put("syncedShareOnlyDates", slot.syncedShareOnlyDates ?: JSONObject.NULL)
             )
         }
         return array.toString()
@@ -68,7 +75,13 @@ internal object CalendarSlotPrefsCodec {
                     accountName = obj.optString("accountName", ""),
                     accountType = obj.optString("accountType", ""),
                     displayName = obj.optString("displayName", ""),
-                    ownerAccount = obj.optString("ownerAccount", "")
+                    ownerAccount = obj.optString("ownerAccount", ""),
+                    shareOnlyDates = obj.optBoolean("shareOnlyDates", false),
+                    syncedShareOnlyDates = if (obj.has("syncedShareOnlyDates") && !obj.isNull("syncedShareOnlyDates")) {
+                        obj.optBoolean("syncedShareOnlyDates")
+                    } else {
+                        null
+                    }
                 )
                 // At most one slot per key.
                 if (slots.none { it.slotKey == slot.slotKey }) slots.add(slot)
@@ -95,7 +108,9 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
         calendarSlots = readOrMigrateSlots(),
         lastSyncAt = prefs.getLong(KEY_LAST_SYNC_AT, 0L),
         lastSyncRunAt = prefs.getLong(KEY_LAST_SYNC_RUN_AT, 0L),
-        deviceSourceCalendarIds = readDeviceIds()
+        deviceSourceCalendarIds = readDeviceIds(),
+        wizardProgress = prefs.getStringSet(KEY_WIZARD_PROGRESS, emptySet())?.toSet() ?: emptySet(),
+        calendarPrivacyDefaults = readCalendarPrivacyDefaults()
     ).let { settings ->
         val connectedIds = settings.calendarSlots.filter { it.isConnected }.map { it.calendarId }.toSet()
         settings.copy(deviceSourceCalendarIds = settings.deviceSourceCalendarIds - connectedIds)
@@ -134,6 +149,20 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
         prefs.getStringSet(KEY_DEVICE_CALENDARS, emptySet())
             ?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet()
 
+    private fun readCalendarPrivacyDefaults(): Map<Long, Boolean> {
+        val map = LinkedHashMap<Long, Boolean>()
+        val raw = prefs.getStringSet(KEY_CALENDAR_PRIVACY, emptySet()).orEmpty()
+        for (entry in raw) {
+            val id = entry.substringBefore('=').toLongOrNull() ?: continue
+            val value = entry.substringAfter('=', "").toBooleanStrictOrNull() ?: continue
+            map[id] = value
+        }
+        return map
+    }
+
+    private fun encodeCalendarPrivacyDefaults(map: Map<Long, Boolean>): Set<String> =
+        map.map { (id, value) -> "$id=$value" }.toSet()
+
     @Synchronized
     private fun update(transform: (AppSettings) -> AppSettings) {
         val raw = transform(_settings.value)
@@ -147,6 +176,8 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
             .putLong(KEY_LAST_SYNC_AT, next.lastSyncAt)
             .putLong(KEY_LAST_SYNC_RUN_AT, next.lastSyncRunAt)
             .putStringSet(KEY_DEVICE_CALENDARS, next.deviceSourceCalendarIds.map { it.toString() }.toSet())
+            .putStringSet(KEY_WIZARD_PROGRESS, next.wizardProgress)
+            .putStringSet(KEY_CALENDAR_PRIVACY, encodeCalendarPrivacyDefaults(next.calendarPrivacyDefaults))
             .apply()
     }
 
@@ -170,7 +201,12 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
                 settings
             } else {
                 val kept = settings.calendarSlots.filter { it.slotKey != canonical.slotKey }
-                settings.copy(calendarSlots = kept + canonical)
+                val privacy = if (canonical.isConnected) {
+                    settings.calendarPrivacyDefaults + (canonical.calendarId to canonical.shareOnlyDates)
+                } else {
+                    settings.calendarPrivacyDefaults
+                }
+                settings.copy(calendarSlots = kept + canonical, calendarPrivacyDefaults = privacy)
             }
         }
     }
@@ -191,8 +227,33 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
         it.copy(deviceSourceCalendarIds = ids)
     }
 
+    override fun rememberedShareOnlyDates(calendarId: Long): Boolean? =
+        current.calendarPrivacyDefaults[calendarId]
+
+    override fun rememberShareOnlyDates(calendarId: Long, shareOnlyDates: Boolean) = update {
+        it.copy(calendarPrivacyDefaults = it.calendarPrivacyDefaults + (calendarId to shareOnlyDates))
+    }
+
+    override fun markSlotShareOnlyDatesSynced(slotKey: String, shareOnlyDates: Boolean) = update { settings ->
+        settings.copy(
+            calendarSlots = settings.calendarSlots.map { slot ->
+                if (slot.slotKey == slotKey) slot.copy(syncedShareOnlyDates = shareOnlyDates) else slot
+            }
+        )
+    }
+
     override fun propertyName(): String = current.propertyName
     override fun setPropertyName(name: String) = update { it.copy(propertyName = name) }
+
+    /** Persists a manual checkmark of the per-room "Set up go-mmt" wizard. */
+    fun setWizardStep(unitId: Long, step: String, done: Boolean) {
+        val key = GoMmtWizard.key(unitId, step)
+        update { settings ->
+            settings.copy(
+                wizardProgress = if (done) settings.wizardProgress + key else settings.wizardProgress - key
+            )
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "homestay_diary_settings"
@@ -201,6 +262,8 @@ class SettingsStore(context: Context) : SyncSettingsProvider {
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_LAST_SYNC_RUN_AT = "last_sync_run_at"
         private const val KEY_DEVICE_CALENDARS = "device_calendars"
+        private const val KEY_WIZARD_PROGRESS = "go_mmt_wizard_v4"
+        private const val KEY_CALENDAR_PRIVACY = "calendar_privacy_v4"
 
         // Legacy v0.1/v0.2 single-calendar keys. Read once for the migration, never written again.
         private const val KEY_CALENDAR_ID = "calendar_id"

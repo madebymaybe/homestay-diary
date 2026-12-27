@@ -32,6 +32,9 @@ interface CalendarSyncStore {
     suspend fun upsertBookingEvent(link: BookingEventEntity)
     suspend fun deleteBookingEvent(bookingId: Long, slotKey: String)
 
+    /** Sets syncedSignature = null for every link of one slot (next push rewrites that calendar). */
+    suspend fun clearSignaturesForSlot(slotKey: String)
+
     /**
      * Deletes all event links of one slot. Not used when disconnecting/reconnecting a slot anymore:
      * those links are parked and adopted when the same calendar returns.
@@ -100,6 +103,9 @@ class RoomCalendarSyncStore(db: AppDatabase) : CalendarSyncStore {
 
     override suspend fun deleteBookingEvent(bookingId: Long, slotKey: String) =
         bookingEventDao.deleteLink(bookingId, slotKey)
+
+    override suspend fun clearSignaturesForSlot(slotKey: String) =
+        bookingEventDao.clearSignaturesForSlot(slotKey)
 
     override suspend fun clearBookingEventsForSlot(slotKey: String) = bookingEventDao.deleteForSlot(slotKey)
 

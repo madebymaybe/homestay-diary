@@ -27,7 +27,17 @@ data class CalendarSlot(
     val accountName: String = "",
     val accountType: String = "",
     val displayName: String = "",
-    val ownerAccount: String = ""
+    val ownerAccount: String = "",
+    /**
+     * Privacy mode for public calendars (for example a calendar shared with go-mmt): events show
+     * only "Booked · <room>" and a minimal machine footer, never guest names, phone or amounts.
+     */
+    val shareOnlyDates: Boolean = false,
+    /**
+     * The privacy mode that was last pushed/synced for this slot's links. Persisted so a privacy
+     * change (even after a restart or a restored preference) is detected and rewrites the slot.
+     */
+    val syncedShareOnlyDates: Boolean? = null
 ) {
     val isConnected: Boolean get() = calendarId != -1L
 
@@ -65,6 +75,13 @@ interface SyncSettingsProvider {
 
     fun deviceSourceCalendarIds(): Set<Long>
     fun setDeviceSourceCalendarIds(ids: Set<Long>)
+
+    /** Privacy mode last used for a calendar id (kept even after its slot is disconnected). */
+    fun rememberedShareOnlyDates(calendarId: Long): Boolean?
+    fun rememberShareOnlyDates(calendarId: Long, shareOnlyDates: Boolean)
+
+    /** Records which privacy mode the slot's links were last synced with (persisted in slots JSON). */
+    fun markSlotShareOnlyDatesSynced(slotKey: String, shareOnlyDates: Boolean)
 
     fun propertyName(): String
     fun setPropertyName(name: String)

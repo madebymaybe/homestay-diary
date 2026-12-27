@@ -18,6 +18,7 @@ import io.github.madebymaybe.homestaydiary.data.UnitEntity
 import io.github.madebymaybe.homestaydiary.data.UnitUsage
 import io.github.madebymaybe.homestaydiary.domain.Conflict
 import io.github.madebymaybe.homestaydiary.domain.ConflictChecker
+import io.github.madebymaybe.homestaydiary.domain.TestHoldResult
 import io.github.madebymaybe.homestaydiary.sync.CalendarInfo
 import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
 import io.github.madebymaybe.homestaydiary.sync.CreatedCalendar
@@ -126,6 +127,19 @@ class MainViewModel(
 
     /** slotKey -> reason for connected slots whose calendar no longer validates. */
     suspend fun checkSlotConnections(): Map<String, String> = repo.checkSlotConnections()
+
+    /** Turns "Share only dates" privacy mode on/off for one connected slot and syncs. */
+    suspend fun setSlotPrivacy(slotKey: String, enabled: Boolean): SyncOutcome? =
+        repo.setSlotPrivacy(slotKey, enabled)
+
+    /** Persists a manual checkmark of the per-room "Set up go-mmt" wizard. */
+    fun setWizardStep(unitId: Long, step: String, done: Boolean) = repo.setWizardStep(unitId, step, done)
+
+    // ---- test hold ----
+
+    suspend fun sendTestHold(unitId: Long): TestHoldResult = repo.sendTestHold(unitId)
+
+    suspend fun removeTestHold(unitId: Long): String = repo.removeTestHold(unitId)
 
     // ---- sources ----
     suspend fun addFeed(label: String, url: String, unitId: Long?): Long? = repo.addFeed(label, url, unitId)

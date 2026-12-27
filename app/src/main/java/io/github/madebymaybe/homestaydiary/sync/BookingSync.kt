@@ -94,6 +94,8 @@ data class ParsedDescription(
 object BookingSync {
     const val TITLE_SEPARATOR = " · "
     const val WHOLE_VILLA = "Whole Villa"
+    /** Placeholder guest shown in events of a "Share only dates" (private/public calendar) slot. */
+    const val PRIVACY_GUEST = "Booked"
     private const val FOOTER_MARKER = "--- homestay diary ---"
     private val footerRegex = Regex("(?m)^\\s*hd:v1(?:;([^\\r\\n]+))?\\s*$")
     private val whitespace = Regex("\\s+")
@@ -222,6 +224,46 @@ object BookingSync {
             append(FOOTER_MARKER).append('\n')
             append(footer)
         }
+    }
+
+    /** Title for a privacy ("Share only dates") slot: `Booked · <Room>` or `Booked · Whole Villa`. */
+    fun privacyTitleFor(booking: BookingEntity, unitName: String?): String =
+        titleFor(PRIVACY_GUEST, booking.status, unitName)
+
+    /** Minimal machine footer for a privacy slot: booking id, dates and status only. */
+    fun privacyFooter(booking: BookingEntity): String {
+        val s = snapshotOf(booking)
+        return buildString {
+            append("hd:v1")
+            append(";id=").append(booking.id)
+            append(";in=").append(isoDate(s.checkInEpochDay))
+            append(";out=").append(isoDate(s.checkOutEpochDay))
+            append(";status=").append(s.status.name)
+        }
+    }
+
+    /**
+     * Description for a privacy slot: only the footer marker and the minimal machine footer, with
+     * no guest name, phone, notes, amounts, pax or source lines.
+     */
+    fun encodePrivateDescription(booking: BookingEntity): String =
+        FOOTER_MARKER + "\n" + privacyFooter(booking)
+
+    /**
+     * Content-based privacy-placeholder detection (independent of the slot's privacy flag): the
+     * title guest is [PRIVACY_GUEST] AND the event carries none of the full-detail fields (no human
+     * Phone/Notes lines and no total/advance/adults/children/source in the footer). A real guest
+     * named "Booked" with a full description is not a placeholder.
+     */
+    fun isPrivacyPlaceholder(guestName: String?, parsed: ParsedDescription): Boolean {
+        if (guestName == null || !guestName.equals(PRIVACY_GUEST, ignoreCase = true)) return false
+        return parsed.phone == null &&
+            parsed.notes == null &&
+            parsed.totalAmount == null &&
+            parsed.advanceAmount == null &&
+            parsed.adults == null &&
+            parsed.children == null &&
+            parsed.source == null
     }
 
     /**

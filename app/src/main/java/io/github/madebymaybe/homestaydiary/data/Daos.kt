@@ -139,6 +139,10 @@ interface BookingEventDao {
     @Query("DELETE FROM booking_events WHERE slotKey = :slotKey")
     suspend fun deleteForSlot(slotKey: String)
 
+    /** Marks every link of this slot stale, so the next push rewrites its events (e.g. privacy toggle). */
+    @Query("UPDATE booking_events SET syncedSignature = NULL WHERE slotKey = :slotKey")
+    suspend fun clearSignaturesForSlot(slotKey: String)
+
     @Query("DELETE FROM booking_events")
     suspend fun deleteAll()
 }

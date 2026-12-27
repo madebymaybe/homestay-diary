@@ -375,4 +375,86 @@ class BookingSyncTest {
         assertEquals("Ramesh \u00B7 Family", parsed.guestName)
         assertEquals("Cottage 3", parsed.unitSuffix)
     }
+
+    @Test
+    fun privacyTitleIsBookedWithRoomOrWholeVilla() {
+        assertEquals("Booked \u00B7 Room 1", BookingSync.privacyTitleFor(sample(), "Room 1"))
+        assertEquals("Booked \u00B7 Whole Villa", BookingSync.privacyTitleFor(sample(unitId = null), null))
+        // Holds keep the same privacy title; status is carried by availability/footer.
+        assertEquals("Booked \u00B7 Room 2", BookingSync.privacyTitleFor(sample(status = BookingStatus.TENTATIVE), "Room 2"))
+    }
+
+    @Test
+    fun privacyFooterHasOnlyIdDatesAndStatus() {
+        val booking = sample()
+        assertEquals(
+            "hd:v1;id=12;in=2026-12-26;out=2026-12-28;status=CONFIRMED",
+            BookingSync.privacyFooter(booking)
+        )
+        val description = BookingSync.encodePrivateDescription(booking)
+        assertFalse(description.contains("Ramesh"))
+        assertFalse(description.contains("98765"))
+        assertFalse(description.contains("Phone:"))
+        assertFalse(description.contains("Notes:"))
+        assertFalse(description.contains("Total:"))
+        assertFalse(description.contains("Guests:"))
+        assertFalse(description.contains("Source:"))
+        assertFalse(description.contains("total="))
+        assertFalse(description.contains("advance="))
+        assertTrue(description.contains("hd:v1;id=12;in=2026-12-26;out=2026-12-28;status=CONFIRMED"))
+    }
+
+    @Test
+    fun privacyDescriptionParsesBackToIdDatesAndStatusWithOtherFieldsMissing() {
+        val booking = sample(status = BookingStatus.TENTATIVE)
+        val parsed = BookingSync.parseDescription(BookingSync.encodePrivateDescription(booking))
+        assertEquals(12L, parsed.bookingId)
+        assertEquals(day(2026, 12, 26), parsed.checkInEpochDay)
+        assertEquals(day(2026, 12, 28), parsed.checkOutEpochDay)
+        assertEquals(BookingStatus.TENTATIVE, parsed.status)
+        assertNull(parsed.totalAmount)
+        assertNull(parsed.advanceAmount)
+        assertNull(parsed.adults)
+        assertNull(parsed.children)
+        assertNull(parsed.source)
+        assertNull(parsed.phone)
+        assertNull(parsed.notes)
+    }
+
+    @Test
+    fun privacyTitleParsesBackToPlaceholderGuestAndRoomSuffix() {
+        val parsed = BookingSync.parseTitle("Booked \u00B7 Room 1", listOf("Room 1", "Room 2"), BookingStatus.CONFIRMED)
+        assertEquals(BookingSync.PRIVACY_GUEST, parsed.guestName)
+        assertEquals("Booked", parsed.guestName)
+        assertEquals("Room 1", parsed.unitSuffix)
+    }
+
+    @Test
+    fun privacyPlaceholderNeedsBookedTitleAndMinimalFooterWithNoHumanLines() {
+        val booking = sample()
+        val minimalParsed = BookingSync.parseDescription(BookingSync.encodePrivateDescription(booking))
+        assertTrue(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed))
+        assertTrue(BookingSync.isPrivacyPlaceholder("booked", minimalParsed)) // case-insensitive
+        assertFalse(BookingSync.isPrivacyPlaceholder("Ramesh", minimalParsed))
+        assertFalse(BookingSync.isPrivacyPlaceholder(null, minimalParsed))
+
+        // A real guest literally named "Booked" with full details is NOT a placeholder.
+        val fullParsed = BookingSync.parseDescription(BookingSync.encodeDescription(booking.copy(guestName = "Booked")))
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", fullParsed))
+
+        // Any single full-detail field (human line or footer field) breaks the placeholder match.
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed.copy(phone = "98765 43210")))
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed.copy(notes = "")))
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed.copy(totalAmount = 5000)))
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed.copy(advanceAmount = 2000)))
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed.copy(adults = 2)))
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed.copy(children = 0)))
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", minimalParsed.copy(source = BookingSource.CALL)))
+
+        // A human line without a footer field (for example a Phone line) also breaks the match.
+        val withPhoneLine = BookingSync.parseDescription(
+            "Phone: 98765 43210\n\n" + BookingSync.encodePrivateDescription(booking)
+        )
+        assertFalse(BookingSync.isPrivacyPlaceholder("Booked", withPhoneLine))
+    }
 }

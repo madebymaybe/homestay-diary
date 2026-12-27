@@ -7,6 +7,7 @@ import io.github.madebymaybe.homestaydiary.data.DeletedBookingEventEntity
 import io.github.madebymaybe.homestaydiary.data.UnitEntity
 import io.github.madebymaybe.homestaydiary.domain.BookingSource
 import io.github.madebymaybe.homestaydiary.domain.BookingStatus
+import io.github.madebymaybe.homestaydiary.domain.ConflictChecker
 import io.github.madebymaybe.homestaydiary.domain.RoomPalette
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -1398,5 +1399,529 @@ class CalendarSyncManagerTest {
         assertNull("Marker with no rows and no legacy columns is an orphan", store.tombstones[74])
         assertEquals(1, report.prunedTombstones)
         assertTrue(store.deletedEvents.isEmpty())
+    }
+
+    // ======================================================= v0.4.0: "Share only dates" privacy mode
+
+    @Test
+    fun privacySlotGetsBookedTitleAndMinimalFooterWhileSharedKeepsFullDetails() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val privacyRoom = room1.copy(shareOnlyDates = true)
+        val settings = settings(shared, privacyRoom)
+        store.seedBooking(
+            booking(
+                id = 1, unitId = 1L, guest = "Ramesh", phone = "98765 43210", notes = "Late arrival",
+                start = day(2026, 12, 1), end = day(2026, 12, 3), total = 5000, advance = 2000,
+                adults = 2, source = BookingSource.CALL, dirty = true, updatedAt = 100
+            )
+        )
+        val sync = manager(store, gateway, settings)
+
+        val report = sync.syncAll()
+
+        val privacyEvent = gateway.eventsOf(1001).values.single()
+        assertEquals("Booked \u00B7 Room 1", privacyEvent.title)
+        assertEquals(
+            "--- homestay diary ---\nhd:v1;id=1;in=2026-12-01;out=2026-12-03;status=CONFIRMED",
+            privacyEvent.description
+        )
+        assertFalse(privacyEvent.description.contains("Ramesh"))
+        assertFalse(privacyEvent.description.contains("98765"))
+        assertFalse(privacyEvent.description.contains("Phone:"))
+        assertFalse(privacyEvent.description.contains("Total:"))
+        assertFalse(privacyEvent.description.contains("Notes:"))
+        assertFalse(privacyEvent.description.contains("total="))
+        assertFalse(privacyEvent.description.contains("source="))
+
+        val sharedEvent = gateway.eventsOf(1000).values.single()
+        assertEquals("Ramesh \u00B7 Room 1", sharedEvent.title)
+        assertTrue(sharedEvent.description.contains("Phone: 98765 43210"))
+        assertTrue(sharedEvent.description.contains("Total: Rs 5000"))
+        assertTrue(sharedEvent.description.contains("Notes: Late arrival"))
+        assertTrue(sharedEvent.description.contains("total=5000"))
+        assertTrue(sharedEvent.description.contains("source=CALL"))
+
+        val privacyCall = gateway.upsertCalls.first { it.calendarId == 1001L }
+        val sharedCall = gateway.upsertCalls.first { it.calendarId == 1000L }
+        assertTrue(privacyCall.shareOnlyDates)
+        assertFalse(sharedCall.shareOnlyDates)
+        assertEquals(2, report.pushed)
+        val updated = store.bookings.getValue(1)
+        assertFalse(updated.dirty)
+        // Both links store the canonical full signature, regardless of the slot's content mode.
+        val canonical = sig(updated)
+        assertEquals(canonical, store.bookingEvents.getValue(1L to "shared").syncedSignature)
+        assertEquals(canonical, store.bookingEvents.getValue(1L to "room:1").syncedSignature)
+
+        gateway.upsertCalls.clear()
+        val second = sync.syncAll()
+        assertTrue("A privacy slot must not churn on repeat sync", gateway.upsertCalls.isEmpty())
+        assertEquals(0, second.updatedFromCalendar)
+        assertEquals(0, second.pushed)
+        assertEquals("Booked \u00B7 Room 1", gateway.eventsOf(1001).values.single().title)
+    }
+
+    @Test
+    fun holdsStayTentativeAndBookedInPrivacyCalendar() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(shared, room1.copy(shareOnlyDates = true))
+        store.seedBooking(
+            booking(
+                id = 2, unitId = 1L, guest = "", dirty = true, updatedAt = 100,
+                status = BookingStatus.TENTATIVE
+            )
+        )
+        val sync = manager(store, gateway, settings)
+
+        sync.syncAll()
+
+        val privacyEvent = gateway.eventsOf(1001).values.single()
+        assertEquals("Booked \u00B7 Room 1", privacyEvent.title)
+        assertEquals(BookingStatus.TENTATIVE, privacyEvent.status)
+        assertTrue(privacyEvent.description.contains("status=TENTATIVE"))
+        val sharedEvent = gateway.eventsOf(1000).values.single()
+        assertEquals("Hold \u00B7 Room 1", sharedEvent.title)
+        assertEquals(BookingStatus.TENTATIVE, sharedEvent.status)
+    }
+
+    @Test
+    fun privacySlotPullDoesNotChurnAndExternalDateChangePropagatesInBothContentModes() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(shared, room1.copy(shareOnlyDates = true))
+        store.seedBooking(
+            booking(
+                id = 1, unitId = 1L, guest = "Ramesh", phone = "98765 43210", notes = "Late arrival",
+                start = day(2026, 12, 1), end = day(2026, 12, 3), total = 5000, advance = 2000,
+                adults = 2, source = BookingSource.CALL, dirty = true, updatedAt = 100
+            )
+        )
+        val sync = manager(store, gateway, settings)
+        sync.syncAll()
+        val sharedEventId = gateway.eventsOf(1000).keys.single()
+        val room1EventId = gateway.eventsOf(1001).keys.single()
+
+        // Its own minimal event matches: no update, no dirty, no write.
+        gateway.upsertCalls.clear()
+        val quiet = sync.syncAll()
+        assertEquals(0, quiet.updatedFromCalendar)
+        assertEquals(0, quiet.pushed)
+        assertTrue(gateway.upsertCalls.isEmpty())
+        assertFalse(store.bookings.getValue(1).dirty)
+        assertEquals("Ramesh", store.bookings.getValue(1).guestName)
+
+        // Somebody moves the dates in Room 1's (privacy) calendar: title stays "Booked \u00B7 Room 1".
+        gateway.seedEvent(
+            calendarId = 1001L,
+            eventId = room1EventId,
+            startEpochDay = day(2026, 12, 2),
+            endEpochDay = day(2026, 12, 5),
+            title = "Booked \u00B7 Room 1",
+            description = "--- homestay diary ---\nhd:v1;id=1;in=2026-12-02;out=2026-12-05;status=CONFIRMED",
+            status = BookingStatus.CONFIRMED
+        )
+        gateway.upsertCalls.clear()
+
+        val report = sync.syncAll()
+
+        assertEquals(1, report.updatedFromCalendar)
+        assertEquals(2, report.pushed)
+        val updated = store.bookings.getValue(1)
+        assertEquals(day(2026, 12, 2), updated.checkInEpochDay)
+        assertEquals(day(2026, 12, 5), updated.checkOutEpochDay)
+        assertEquals("Ramesh", updated.guestName) // placeholder "Booked" did not overwrite the guest
+        assertEquals("98765 43210", updated.phone)
+        assertEquals("Late arrival", updated.notes)
+        assertEquals(5000L, updated.totalAmount)
+        assertEquals(2000L, updated.advanceAmount)
+        assertEquals(2, updated.adults)
+        assertEquals(BookingSource.CALL, updated.source)
+        assertFalse(updated.dirty)
+
+        val sharedEvent = gateway.eventsOf(1000).getValue(sharedEventId)
+        assertEquals("Ramesh \u00B7 Room 1", sharedEvent.title)
+        assertTrue(sharedEvent.description.contains("Check-in: 2026-12-02"))
+        assertTrue(sharedEvent.description.contains("Check-out: 2026-12-05"))
+        assertTrue(sharedEvent.description.contains("Phone: 98765 43210"))
+        assertTrue(sharedEvent.description.contains("Total: Rs 5000"))
+        assertEquals(setOf(sharedEventId), gateway.eventsOf(1000).keys)
+
+        val privacyEvent = gateway.eventsOf(1001).getValue(room1EventId)
+        assertEquals("Booked \u00B7 Room 1", privacyEvent.title)
+        assertTrue(privacyEvent.description.contains("hd:v1;id=1;in=2026-12-02;out=2026-12-05;status=CONFIRMED"))
+        assertFalse(privacyEvent.description.contains("Ramesh"))
+        assertFalse(privacyEvent.description.contains("98765"))
+        assertFalse(privacyEvent.description.contains("Total:"))
+        assertEquals(setOf(room1EventId), gateway.eventsOf(1001).keys)
+
+        val canonical = sig(updated)
+        assertEquals(canonical, store.bookingEvents.getValue(1L to "shared").syncedSignature)
+        assertEquals(canonical, store.bookingEvents.getValue(1L to "room:1").syncedSignature)
+
+        gateway.upsertCalls.clear()
+        val settled = sync.syncAll()
+        assertTrue(gateway.upsertCalls.isEmpty())
+        assertEquals(0, settled.updatedFromCalendar)
+        assertEquals(0, settled.pushed)
+    }
+
+    @Test
+    fun togglingPrivacyRewritesOnlyThatSlotBothWays() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(shared, room1)
+        store.seedBooking(booking(id = 1, unitId = 1L, guest = "Ramesh", dirty = true, updatedAt = 100))
+        val sync = manager(store, gateway, settings)
+        sync.syncAll()
+        assertEquals("Ramesh \u00B7 Room 1", gateway.eventsOf(1001).values.single().title)
+        val sharedBefore = gateway.eventsOf(1000).values.single()
+        gateway.upsertCalls.clear()
+
+        // Privacy on: only the Room 1 links are marked stale and rewritten.
+        assertTrue(sync.setSlotPrivacy("room:1", true))
+        assertTrue(settings.slots.first { it.slotKey == "room:1" }.shareOnlyDates)
+        assertNull(store.bookingEvents.getValue(1L to "room:1").syncedSignature)
+        assertNotNull(store.bookingEvents.getValue(1L to "shared").syncedSignature)
+        val onReport = sync.syncAll()
+
+        assertEquals(1, onReport.pushed)
+        assertEquals(listOf(1001L), gateway.upsertCalls.map { it.calendarId })
+        assertTrue(gateway.upsertCalls.single().shareOnlyDates)
+        assertEquals("Booked \u00B7 Room 1", gateway.eventsOf(1001).values.single().title)
+        assertFalse(gateway.eventsOf(1001).values.single().description.contains("Phone:"))
+        assertEquals("Ramesh \u00B7 Room 1", gateway.eventsOf(1000).values.single().title)
+        assertEquals(sharedBefore, gateway.eventsOf(1000).values.single())
+        val canonical = sig(store.bookings.getValue(1))
+        assertEquals(canonical, store.bookingEvents.getValue(1L to "room:1").syncedSignature)
+
+        gateway.upsertCalls.clear()
+        assertTrue(sync.syncAll().pushed == 0)
+        assertTrue(gateway.upsertCalls.isEmpty())
+
+        // Privacy off: only Room 1 is rewritten back to full details.
+        assertTrue(sync.setSlotPrivacy("room:1", false))
+        assertFalse(settings.slots.first { it.slotKey == "room:1" }.shareOnlyDates)
+        assertNull(store.bookingEvents.getValue(1L to "room:1").syncedSignature)
+        val offReport = sync.syncAll()
+
+        assertEquals(1, offReport.pushed)
+        assertEquals(listOf(1001L), gateway.upsertCalls.map { it.calendarId })
+        assertFalse(gateway.upsertCalls.single().shareOnlyDates)
+        val roomEvent = gateway.eventsOf(1001).values.single()
+        assertEquals("Ramesh \u00B7 Room 1", roomEvent.title)
+        assertTrue(roomEvent.description.contains("Phone: 98765 43210"))
+        assertTrue(roomEvent.description.contains("Total: Rs 5000"))
+        assertEquals(sharedBefore, gateway.eventsOf(1000).values.single())
+        assertEquals(canonical, store.bookingEvents.getValue(1L to "room:1").syncedSignature)
+
+        gateway.upsertCalls.clear()
+        assertTrue(sync.syncAll().pushed == 0)
+        assertTrue(gateway.upsertCalls.isEmpty())
+        // A slot that is not connected cannot be toggled.
+        assertFalse(sync.setSlotPrivacy("room:2", true))
+    }
+
+    @Test
+    fun unknownEventInPrivacySlotStillImportsAndBlocksDates() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(room1.copy(shareOnlyDates = true))
+        gateway.seedEvent(
+            calendarId = 1001L,
+            eventId = 701L,
+            startEpochDay = day(2026, 12, 10),
+            endEpochDay = day(2026, 12, 12),
+            title = "Walk-in \u00B7 Room 1",
+            description = "Phone: 9000000000",
+            status = BookingStatus.CONFIRMED
+        )
+        val sync = manager(store, gateway, settings)
+
+        val report = sync.syncAll()
+
+        assertEquals(1, report.importedFromCalendar)
+        val imported = store.bookings.values.single()
+        assertEquals(1L, imported.unitId)
+        assertEquals("Walk-in", imported.guestName)
+        assertEquals(day(2026, 12, 10), imported.checkInEpochDay)
+        assertEquals(day(2026, 12, 12), imported.checkOutEpochDay)
+
+        val candidate = BookingEntity(
+            unitId = 1L,
+            guestName = "New Guest",
+            checkInEpochDay = day(2026, 12, 10),
+            checkOutEpochDay = day(2026, 12, 11),
+            status = BookingStatus.CONFIRMED
+        )
+        val conflicts = ConflictChecker.findConflicts(
+            candidate = candidate,
+            excludeBookingId = null,
+            bookings = store.bookings.values.toList(),
+            blocks = emptyList(),
+            unitNames = mapOf(1L to "Room 1")
+        )
+        assertTrue("Imported privacy-calendar event must block overlapping bookings", conflicts.isNotEmpty())
+    }
+
+    // ======================================================= v0.4.0 audit fixes
+
+    private fun seedMinimalPrivacyEvent(
+        store: InMemoryCalendarSyncStore,
+        gateway: FakeCalendarGateway,
+        booking: BookingEntity,
+        slot: CalendarSlot,
+        eventId: Long,
+        linkSignature: String?,
+        withLink: Boolean = true
+    ) {
+        gateway.seedEvent(
+            calendarId = slot.calendarId,
+            eventId = eventId,
+            startEpochDay = booking.checkInEpochDay,
+            endEpochDay = booking.checkOutEpochDay,
+            title = BookingSync.privacyTitleFor(booking, "Room 1"),
+            description = BookingSync.encodePrivateDescription(booking),
+            status = booking.status
+        )
+        if (withLink) {
+            store.seedBookingEvent(
+                BookingEventEntity(
+                    bookingId = booking.id,
+                    slotKey = slot.slotKey,
+                    calendarId = slot.calendarId,
+                    eventId = eventId,
+                    eventUid = "uid-$eventId",
+                    syncedSignature = linkSignature
+                )
+            )
+        }
+    }
+
+    @Test
+    fun minimalBookedEventOnNonPrivacySlotKeepsExistingGuestWithoutChurn() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(shared, room1) // non-privacy slots
+        val b = booking(
+            id = 1, unitId = 1L, guest = "Ramesh", phone = "98765 43210", notes = "Late arrival",
+            start = day(2026, 12, 1), end = day(2026, 12, 3), total = 5000, advance = 2000,
+            adults = 2, source = BookingSource.CALL, dirty = false, updatedAt = 100
+        )
+        store.seedBooking(b)
+        // Shared copy has full details and its link is current.
+        gateway.seedEvent(
+            calendarId = 1000L, eventId = 500L,
+            startEpochDay = b.checkInEpochDay, endEpochDay = b.checkOutEpochDay,
+            title = "Ramesh \u00B7 Room 1",
+            description = BookingSync.encodeDescription(b),
+            status = b.status
+        )
+        store.seedBookingEvent(BookingEventEntity(1, "shared", 1000L, 500L, "uid-500", sig(b)))
+        // Room 1 is NOT privacy, yet it holds a stale privacy-formatted event whose link claims current.
+        seedMinimalPrivacyEvent(store, gateway, b, room1, eventId = 501L, linkSignature = sig(b))
+
+        val report = manager(store, gateway, settings).syncAll()
+
+        val stored = store.bookings.getValue(1)
+        assertEquals("Booked placeholder must never overwrite the real guest", "Ramesh", stored.guestName)
+        assertEquals("98765 43210", stored.phone)
+        assertEquals("Late arrival", stored.notes)
+        assertEquals(5000L, stored.totalAmount)
+        assertEquals(2000L, stored.advanceAmount)
+        assertEquals(2, stored.adults)
+        assertEquals(BookingSource.CALL, stored.source)
+        assertFalse(stored.dirty)
+        assertEquals(0, report.updatedFromCalendar)
+        assertEquals(0, report.pushed)
+        assertEquals(1, gateway.eventsOf(1000).size)
+        assertEquals(1, gateway.eventsOf(1001).size)
+
+        gateway.upsertCalls.clear()
+        val second = manager(store, gateway, settings).syncAll()
+        assertTrue("Second sync must be a no-op", gateway.upsertCalls.isEmpty())
+        assertEquals(0, second.updatedFromCalendar)
+        assertEquals(0, second.pushed)
+        assertEquals("Ramesh", store.bookings.getValue(1).guestName)
+    }
+
+    @Test
+    fun minimalBookedEventWithClearedLinkOnNonPrivacySlotIsRepairedWithoutChangingGuest() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(shared, room1)
+        val b = booking(
+            id = 1, unitId = 1L, guest = "Ramesh", phone = "98765 43210", notes = "Late arrival",
+            start = day(2026, 12, 1), end = day(2026, 12, 3), total = 5000, advance = 2000,
+            adults = 2, source = BookingSource.CALL, dirty = false, updatedAt = 100
+        )
+        store.seedBooking(b)
+        gateway.seedEvent(
+            calendarId = 1000L, eventId = 500L,
+            startEpochDay = b.checkInEpochDay, endEpochDay = b.checkOutEpochDay,
+            title = "Ramesh \u00B7 Room 1",
+            description = BookingSync.encodeDescription(b),
+            status = b.status
+        )
+        store.seedBookingEvent(BookingEventEntity(1, "shared", 1000L, 500L, "uid-500", sig(b)))
+        // No Room 1 link at all: the minimal privacy event is found by its footer id and updated.
+        seedMinimalPrivacyEvent(store, gateway, b, room1, eventId = 501L, linkSignature = null, withLink = false)
+
+        val sync = manager(store, gateway, settings)
+        val report = sync.syncAll()
+
+        val stored = store.bookings.getValue(1)
+        assertEquals("Ramesh", stored.guestName)
+        assertFalse(stored.dirty)
+        assertEquals(0, report.updatedFromCalendar)
+        // The non-privacy slot was repaired to full details in place (same event id).
+        assertEquals(setOf(501L), gateway.eventsOf(1001).keys)
+        val roomEvent = gateway.eventsOf(1001).getValue(501L)
+        assertEquals("Ramesh \u00B7 Room 1", roomEvent.title)
+        assertTrue(roomEvent.description.contains("Phone: 98765 43210"))
+        assertEquals("Ramesh \u00B7 Room 1", gateway.eventsOf(1000).getValue(500L).title)
+
+        gateway.upsertCalls.clear()
+        val second = sync.syncAll()
+        assertTrue("Second sync must be a no-op", gateway.upsertCalls.isEmpty())
+        assertEquals(0, second.updatedFromCalendar)
+        assertEquals(0, second.pushed)
+    }
+
+    @Test
+    fun privacyPushFailureThenPullOnNonPrivacySlotPreservesGuestAndRetries() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(shared, room1.copy(shareOnlyDates = true))
+        val b = booking(
+            id = 1, unitId = 1L, guest = "Ramesh", phone = "98765 43210", notes = "Late arrival",
+            dirty = true, updatedAt = 100
+        )
+        store.seedBooking(b)
+        val sync = manager(store, gateway, settings)
+        sync.syncAll()
+        val room1EventId = gateway.eventsOf(1001).keys.single()
+        assertEquals("Booked \u00B7 Room 1", gateway.eventsOf(1001).getValue(room1EventId).title)
+
+        // Privacy turned off; before the rewrite reaches Room 1, its push fails.
+        assertTrue(sync.setSlotPrivacy("room:1", false))
+        gateway.failUpsertCalendars.add(1001L)
+        gateway.upsertCalls.clear()
+
+        val failed = sync.syncAll()
+
+        assertEquals(1, failed.failedPushes)
+        assertEquals(0, failed.updatedFromCalendar)
+        val stored = store.bookings.getValue(1)
+        assertEquals("Booked placeholder from the stale privacy event must not overwrite the guest", "Ramesh", stored.guestName)
+        assertEquals("98765 43210", stored.phone)
+        assertEquals("Late arrival", stored.notes)
+        assertEquals(5000L, stored.totalAmount)
+        assertFalse(stored.dirty)
+        assertEquals("Room 1 still holds the old privacy event until the retry succeeds", "Booked \u00B7 Room 1", gateway.eventsOf(1001).getValue(room1EventId).title)
+        assertEquals("Ramesh \u00B7 Room 1", gateway.eventsOf(1000).values.single().title)
+        assertEquals(0, gateway.eventsOf(1000).keys.count { it != 500L })
+
+        // The failed push is retried on the next sync and rewrites full details into Room 1.
+        gateway.failUpsertCalendars.clear()
+        gateway.upsertCalls.clear()
+        val retried = sync.syncAll()
+
+        assertEquals(1, retried.pushed)
+        assertEquals(listOf(1001L), gateway.upsertCalls.map { it.calendarId })
+        assertFalse(gateway.upsertCalls.single().shareOnlyDates)
+        val repaired = gateway.eventsOf(1001).getValue(room1EventId)
+        assertEquals("Ramesh \u00B7 Room 1", repaired.title)
+        assertTrue(repaired.description.contains("Phone: 98765 43210"))
+        assertTrue(repaired.description.contains("Total: Rs 5000"))
+        assertEquals("Ramesh", store.bookings.getValue(1).guestName)
+        assertEquals(0, retried.updatedFromCalendar)
+
+        gateway.upsertCalls.clear()
+        val settled = sync.syncAll()
+        assertTrue(gateway.upsertCalls.isEmpty())
+        assertEquals(0, settled.pushed)
+        assertEquals(0, settled.updatedFromCalendar)
+    }
+
+    @Test
+    fun rememberedPrivacySurvivesDisconnectAndReconnectSameCalendar() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = FakeSyncSettings(emptyList())
+        store.seedBooking(booking(id = 1, unitId = 1L, guest = "First Guest", phone = "98765 43210", dirty = true, updatedAt = 100))
+        val sync = manager(store, gateway, settings)
+
+        assertTrue(sync.connectSlot(room1.copy(shareOnlyDates = true)).ok)
+        assertEquals(true, settings.calendarPrivacyDefaults[1001L])
+        sync.syncAll()
+        assertEquals("Booked \u00B7 Room 1", gateway.eventsOf(1001).values.single().title)
+        assertFalse(gateway.eventsOf(1001).values.single().description.contains("98765"))
+
+        sync.removeSlot("room:1")
+        assertEquals(true, settings.calendarPrivacyDefaults[1001L]) // memory survives disconnect
+        assertTrue(settings.slots.none { it.slotKey == "room:1" })
+
+        // Reconnect the same calendar with a fresh default slot (shareOnlyDates = false).
+        val reconnect = sync.connectSlot(room1)
+        assertTrue(reconnect.ok)
+        val saved = settings.slots.first { it.slotKey == "room:1" }
+        assertEquals("Remembered privacy mode must be applied on reconnect", true, saved.shareOnlyDates)
+        assertEquals(true, settings.calendarPrivacyDefaults[1001L])
+
+        // A new booking pushed after reconnect must not leak guest details into the public calendar.
+        store.seedBooking(booking(id = 2, unitId = 1L, guest = "New Guest", phone = "90000 00000", dirty = true, updatedAt = 200))
+        gateway.upsertCalls.clear()
+        sync.syncAll()
+
+        assertTrue("Booked \u00B7 Room 1", gateway.eventsOf(1001).values.any { it.title == "Booked \u00B7 Room 1" })
+        assertEquals(2, gateway.eventsOf(1001).size)
+        for (event in gateway.eventsOf(1001).values) {
+            assertFalse(event.title.contains("New Guest"))
+            assertFalse(event.title.contains("First Guest"))
+            assertFalse(event.description.contains("90000 00000"))
+            assertFalse(event.description.contains("98765 43210"))
+            assertFalse(event.description.contains("Phone:"))
+        }
+        assertTrue(gateway.upsertCalls.none { it.shareOnlyDates.not() })
+    }
+
+    @Test
+    fun persistedSyncedPrivacyMarkerDetectsOutOfBandChangeAndUpdatesAfterRewrite() = runBlocking {
+        val store = baseStore()
+        val gateway = FakeCalendarGateway()
+        val settings = settings(shared, room1)
+        store.seedBooking(booking(id = 1, unitId = 1L, guest = "Ramesh", dirty = true, updatedAt = 100))
+        val sync = manager(store, gateway, settings)
+        sync.syncAll()
+        assertEquals("Ramesh \u00B7 Room 1", gateway.eventsOf(1001).values.single().title)
+        // After a normal sync the persisted marker matches the slot's privacy mode (false).
+        assertEquals(false, settings.slots.first { it.slotKey == "room:1" }.syncedShareOnlyDates)
+
+        // Out-of-band change (for example a restored/edited setting): privacy=true, marker still false.
+        settings.slots = settings.slots.map { slot ->
+            if (slot.slotKey == "room:1") slot.copy(shareOnlyDates = true) else slot
+        }
+        gateway.upsertCalls.clear()
+
+        val report = sync.syncAll()
+
+        assertEquals(1, report.pushed)
+        assertEquals(listOf(1001L), gateway.upsertCalls.map { it.calendarId })
+        assertTrue(gateway.upsertCalls.single().shareOnlyDates)
+        assertEquals("Booked \u00B7 Room 1", gateway.eventsOf(1001).values.single().title)
+        assertFalse(gateway.eventsOf(1001).values.single().description.contains("Phone:"))
+        assertEquals("Ramesh \u00B7 Room 1", gateway.eventsOf(1000).values.single().title)
+        val storedSlot = settings.slots.first { it.slotKey == "room:1" }
+        assertEquals(true, storedSlot.shareOnlyDates)
+        assertEquals("Marker is updated after the rewrite", true, storedSlot.syncedShareOnlyDates)
+
+        gateway.upsertCalls.clear()
+        val second = sync.syncAll()
+        assertTrue("Second sync is stable and writes nothing", gateway.upsertCalls.isEmpty())
+        assertEquals(0, second.updatedFromCalendar)
+        assertEquals(0, second.pushed)
+        assertEquals(true, settings.slots.first { it.slotKey == "room:1" }.syncedShareOnlyDates)
     }
 }

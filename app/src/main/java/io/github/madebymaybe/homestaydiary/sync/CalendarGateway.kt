@@ -66,9 +66,17 @@ interface CalendarGateway {
     suspend fun queryEvents(calendarId: Long): List<CalendarEvent>?
     /**
      * Creates or updates this booking's event in one calendar. [existingEventId] is the event to
-     * update (from the slot's booking_events link); null inserts a new event.
+     * update (from the slot's booking_events link); null inserts a new event. When
+     * [shareOnlyDates] is true (privacy slot) the title is `Booked · <room>` and the description
+     * carries only the minimal machine footer.
      */
-    suspend fun upsertEvent(calendarId: Long, booking: BookingEntity, unitName: String?, existingEventId: Long? = null): CalendarEventRef?
+    suspend fun upsertEvent(
+        calendarId: Long,
+        booking: BookingEntity,
+        unitName: String?,
+        existingEventId: Long? = null,
+        shareOnlyDates: Boolean = false
+    ): CalendarEventRef?
     suspend fun deleteEvent(eventId: Long): Boolean
 }
 
@@ -342,17 +350,25 @@ class AndroidCalendarGateway(private val resolver: ContentResolver) : CalendarGa
         calendarId: Long,
         booking: BookingEntity,
         unitName: String?,
-        existingEventId: Long?
+        existingEventId: Long?,
+        shareOnlyDates: Boolean
     ): CalendarEventRef? = withContext(Dispatchers.IO) {
         val snapshot = BookingSync.snapshotOf(booking)
         try {
+            val title = if (shareOnlyDates) {
+                BookingSync.privacyTitleFor(booking, unitName)
+            } else {
+                BookingSync.titleFor(snapshot.guestName, snapshot.status, unitName)
+            }
+            val description = if (shareOnlyDates) {
+                BookingSync.encodePrivateDescription(booking)
+            } else {
+                BookingSync.encodeDescription(booking)
+            }
             val values = ContentValues().apply {
                 put(CalendarContract.Events.CALENDAR_ID, calendarId)
-                put(
-                    CalendarContract.Events.TITLE,
-                    BookingSync.titleFor(snapshot.guestName, snapshot.status, unitName)
-                )
-                put(CalendarContract.Events.DESCRIPTION, BookingSync.encodeDescription(booking))
+                put(CalendarContract.Events.TITLE, title)
+                put(CalendarContract.Events.DESCRIPTION, description)
                 put(CalendarContract.Events.ALL_DAY, 1)
                 put(CalendarContract.Events.DTSTART, CalendarDates.epochDayToUtcMillis(snapshot.checkInEpochDay))
                 put(CalendarContract.Events.DTEND, CalendarDates.epochDayToUtcMillis(snapshot.checkOutEpochDay))

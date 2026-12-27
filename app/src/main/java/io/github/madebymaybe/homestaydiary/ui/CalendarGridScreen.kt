@@ -361,7 +361,7 @@ fun CalendarGridScreen(
                             freeTarget = null
                             scope.launch {
                                 viewModel.saveBooking(candidate)
-                                snackbarHostState.showSnackbar("Held ${UiFormat.dayMonth(target.second)} for $unit.name.")
+                                snackbarHostState.showSnackbar("Held ${UiFormat.dayMonth(target.second)} for ${unit.name}.")
                             }
                         } else {
                             holdConflicts = conflicts

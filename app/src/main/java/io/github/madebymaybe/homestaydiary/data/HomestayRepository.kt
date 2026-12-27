@@ -4,6 +4,10 @@ import androidx.room.withTransaction
 import io.github.madebymaybe.homestaydiary.domain.BookingStatus
 import io.github.madebymaybe.homestaydiary.domain.RoomPalette
 import io.github.madebymaybe.homestaydiary.domain.StayMath
+import io.github.madebymaybe.homestaydiary.domain.TestHoldPlanner
+import io.github.madebymaybe.homestaydiary.domain.TestHoldResult
+import java.time.Instant
+import java.time.ZoneId
 import io.github.madebymaybe.homestaydiary.sync.BackupRestoreManager
 import io.github.madebymaybe.homestaydiary.sync.CalendarGateway
 import io.github.madebymaybe.homestaydiary.sync.CalendarSlot
@@ -263,6 +267,111 @@ class HomestayRepository(
 
     /** slotKey -> plain-language reason for every connected slot whose calendar no longer validates. */
     suspend fun checkSlotConnections(): Map<String, String> = calendarSync.checkSlotConnections()
+
+    /**
+     * Turns the "Share only dates" privacy mode of one connected slot on/off, then syncs so its
+     * events are rewritten in the new content mode (minimal "Booked · Room" or full details).
+     */
+    suspend fun setSlotPrivacy(slotKey: String, enabled: Boolean): SyncOutcome? {
+        val ok = calendarSync.setSlotPrivacy(slotKey, enabled)
+        if (!ok) return null
+        val report = calendarSync.syncAll()
+        return SyncOutcome(report.message, report)
+    }
+
+    /** Persists a manual checkmark of the per-room "Set up go-mmt" wizard. */
+    fun setWizardStep(unitId: Long, step: String, done: Boolean) {
+        settingsStore.setWizardStep(unitId, step, done)
+    }
+
+    // ------------------------------------------------------------- test hold
+
+    /**
+     * Creates a normal TENTATIVE "Test hold" booking for [unitId] on the first free night in the
+     * next two weeks and pushes it through the normal calendar sync. Returns the existing active
+     * test hold instead of creating another one.
+     */
+    suspend fun sendTestHold(unitId: Long): TestHoldResult {
+        val unit = unitDao.getById(unitId)
+            ?: return TestHoldResult(ok = false, message = "That room no longer exists.")
+        val roomSlot = settingsStore.calendarSlots().firstOrNull {
+            it.kind == CalendarSlotKind.ROOM && it.unitId == unitId && it.isConnected
+        }
+        if (roomSlot == null) {
+            return TestHoldResult(
+                ok = false,
+                unitId = unitId,
+                unitName = unit.name,
+                message = "Connect this room's calendar first."
+            )
+        }
+        // Validate the calendar identity under the sync lock before creating anything: a hold that
+        // silently never reaches a reconnecting/invalid calendar would be misleading.
+        val validation = calendarSync.runExclusive { gateway.validateCalendar(roomSlot.toConnection()) }
+        if (!validation.valid) {
+            return TestHoldResult(
+                ok = false,
+                unitId = unitId,
+                unitName = unit.name,
+                message = "This room's calendar needs reconnecting in Settings before a test hold can be sent."
+            )
+        }
+        val today = Instant.ofEpochMilli(clock()).atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay()
+        val bookings = bookingDao.getAllOnce()
+        val existing = TestHoldPlanner.activeTestHoldForRoom(unitId, bookings, today)
+        if (existing != null) {
+            return TestHoldResult(
+                ok = true,
+                created = false,
+                existing = true,
+                unitId = unitId,
+                unitName = unit.name,
+                startEpochDay = existing.checkInEpochDay,
+                bookingId = existing.id,
+                message = "Test hold already exists."
+            )
+        }
+        val day = TestHoldPlanner.findFreeNight(unitId, today, bookings, blockDao.getAllOnce())
+            ?: return TestHoldResult(
+                ok = false,
+                unitId = unitId,
+                unitName = unit.name,
+                message = "No free night in the next two weeks to place a test hold."
+            )
+        val saved = saveBooking(TestHoldPlanner.newHold(unitId, day))
+        val sent = calendarSync.pushBooking(saved.id)
+        if (!sent) {
+            return TestHoldResult(
+                ok = false,
+                created = false,
+                unitId = unitId,
+                unitName = unit.name,
+                startEpochDay = day,
+                bookingId = saved.id,
+                message = "The test hold was saved in the app but could not be sent to this room's calendar. " +
+                    "Check the calendar connection and sync, or remove the test hold."
+            )
+        }
+        return TestHoldResult(
+            ok = true,
+            created = true,
+            unitId = unitId,
+            unitName = unit.name,
+            startEpochDay = day,
+            bookingId = saved.id,
+            message = "Test hold created."
+        )
+    }
+
+    /** Deletes the room's active test hold booking(s) through the normal tombstone-cleaning delete. */
+    suspend fun removeTestHold(unitId: Long): String {
+        val holds = bookingDao.getAllOnce().filter {
+            it.unitId == unitId && it.status != BookingStatus.CANCELLED && TestHoldPlanner.isTestHold(it)
+        }
+        if (holds.isEmpty()) return "No test hold found for this room."
+        for (hold in holds) calendarSync.deleteBooking(hold)
+        return if (holds.size == 1) "Test hold removed." else "${holds.size} test holds removed."
+    }
 
     // ------------------------------------------------------------- external data
 
